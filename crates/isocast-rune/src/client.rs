@@ -12,13 +12,16 @@ use isocast_protocol::api::{EngineState, Event, Live, Method, Report, RpcError, 
 use isocast_protocol::devices::Devices;
 use isocast_protocol::hotkeys::Hotkeys;
 use isocast_protocol::library::LibraryAction;
+use isocast_protocol::mic_watch::AudioAlert;
 use isocast_protocol::stream::{StreamState, StreamStatus};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::daemon::{self, CallError, Link, Request, Update};
 use crate::session::Session;
-use crate::{App, clock, diagnostics, engine, history, library, model, projectors};
+use crate::{
+    App, alerts, clock, cover, cues, diagnostics, engine, history, library, model, projectors,
+};
 
 type Reply = Box<dyn FnOnce(&mut App, Result<Value, CallError>)>;
 type EditDone = Box<dyn FnOnce(&mut App, bool)>;
@@ -26,6 +29,8 @@ type EditDone = Box<dyn FnOnce(&mut App, bool)>;
 #[derive(Default)]
 pub struct ClientState {
     requests: Option<Sender<Request>>,
+    /// A second connection, never behind a slow call.
+    urgent: Option<Sender<Request>>,
     updates: Option<Receiver<Update>>,
     next_id: u64,
     replies: HashMap<u64, Reply>,
@@ -57,6 +62,7 @@ impl ClientState {
         let (requests, asked) = mpsc::channel();
         let (tell, updates) = mpsc::channel();
         let state = Self {
+            urgent: Some(requests.clone()),
             requests: Some(requests),
             updates: Some(updates),
             ..Self::default()
@@ -69,11 +75,13 @@ pub fn start(s: &mut App, wake: rune::Waker) {
     let (tx, rx) = mpsc::channel();
     s.session.link = Some(Link::Connecting);
     s.client.updates = Some(rx);
-    s.client.requests = Some(daemon::start(move |update| {
+    let deliver = move |update| {
         if tx.send(update).is_ok() {
             wake();
         }
-    }));
+    };
+    s.client.urgent = Some(daemon::start_urgent(deliver.clone()));
+    s.client.requests = Some(daemon::start(deliver));
 }
 
 /// The streams on air or trying to be.
@@ -208,11 +216,32 @@ impl App {
         ) {
             self.session.record_epoch += 1;
         }
+        self.queue(false, method, reply);
+    }
+
+    /// A call that goes ahead of everything already asked.
+    pub fn call_now(
+        &mut self,
+        method: Method,
+        reply: impl FnOnce(&mut App, Result<Value, CallError>) + 'static,
+    ) {
+        self.queue(true, method, reply);
+    }
+
+    fn queue(
+        &mut self,
+        urgent: bool,
+        method: Method,
+        reply: impl FnOnce(&mut App, Result<Value, CallError>) + 'static,
+    ) {
         self.client.next_id += 1;
         let id = self.client.next_id;
-        if self
-            .client
-            .requests
+        let queue = if urgent {
+            &self.client.urgent
+        } else {
+            &self.client.requests
+        };
+        if queue
             .as_ref()
             .is_some_and(|tx| tx.send(Request { id, method }).is_ok())
         {
@@ -285,6 +314,7 @@ impl App {
         self.client.reload_at = None;
         self.client.status_at = None;
         self.session.loaded = false;
+        cover::disconnected(self);
         if self.session.editing() {
             self.session.forget_undo();
         }
@@ -315,7 +345,10 @@ impl App {
         self.client.last_edit_at = None;
         self.install_setup(live);
         self.refresh_status();
+        // Connected before it is needed.
+        self.call_now(Method::Hello, |_, _| {});
         library::reload(self);
+        cues::refresh(self);
         history::reconnected(self);
         if self.session.devices.is_some() {
             self.load_devices();
@@ -388,7 +421,11 @@ impl App {
             if !s.busy_replay {
                 s.replay = status.replay.clone();
             }
+            let covered = status.cover.clone();
+            alerts::read(&app.alerts, s.status.as_ref(), &mut status, asked);
             s.status = Some(status);
+            alerts::tidy(app);
+            cover::read(app, covered, asked);
             app.prune_selection();
             diagnostics::status_changed(app);
         });
@@ -410,6 +447,7 @@ impl App {
                 by,
             } => {
                 history::changed(self, version, by);
+                cues::setup_changed(self);
                 if revision > self.session.revision && !self.session.editing() {
                     self.reload();
                 }
@@ -502,6 +540,7 @@ impl App {
             }
             Event::SourceChanged { status } => {
                 self.session.running.insert(status.source.clone(), status);
+                alerts::tidy(self);
             }
             Event::EngineChanged { running: true } => self.read_status(true),
             Event::EngineChanged { running: false } => {
@@ -509,6 +548,26 @@ impl App {
                 self.session.levels.clear();
             }
             Event::Stream { stream, .. } => self.stream_changed(stream),
+            Event::AudioAlert {
+                kind,
+                source,
+                state,
+                since,
+            } => alerts::changed(
+                self,
+                AudioAlert {
+                    kind,
+                    source,
+                    since,
+                },
+                state,
+            ),
+            Event::CuesChanged { .. } => cues::refresh(self),
+            Event::CueFired {
+                id, error, words, ..
+            } => cues::fired(self, &id, error, &words),
+            Event::CueSkipped { id, why, words, .. } => cues::skipped(self, &id, &why, &words),
+            Event::CoverChanged { cover } => cover::changed(self, cover),
             Event::VirtualCamera { camera } => self.session.vcam = Some(camera),
             Event::Replay { replay } => self.session.set_replay(replay),
             Event::ReplaySaved { saved } if !self.session.saving_replay => {

@@ -17,6 +17,7 @@ A complete session description.
 | `audio` | [AudioSetup](#audiosetup) | How sources' balance pans them, and where monitored sources play. |
 | `canvas` (required) | [Canvas](#canvas) | The composited output canvas. |
 | `canvases` | list of [VerticalCanvas](#verticalcanvas) | More canvases, each with its own id, size, frame rate, scene (or the main one's, laid out its own way), recording and streams, for streaming one show to several platforms in their own shapes (#84): `[[canvases]]` with an `id`, otherwise as `[vertical]`. |
+| `cover` | [CoverSettings](#coversettings) | What viewers see and hear while the program is covered (`isocast cover on`). |
 | `developer` | [DeveloperSettings](#developersettings) | Developer mode: verbose logs and timing traces (the profile's). |
 | `governor` | [GovernorSettings](#governorsettings) | |
 | `hotkeys` | [Config](#config) | Profile hotkeys. Absent/empty keeps legacy profiles unchanged. |
@@ -38,8 +39,19 @@ Audio settings for the whole setup.
 
 | Field | Type | Description |
 |---|---|---|
+| `alerts` | [AudioAlertsSettings](#audioalertssettings) | Live audio alerts (talking into a muted mic, dead mic, silent program). |
 | `monitoring_device` | string | The output device monitored sources play through: "default" (the system output, following it when it changes), or an id, name or part of a name from `isocast devices`. Default `"default"`. |
 | `pan_law` | [PanLaw](#panlaw) | How a source's `balance` lowers the side it moves away from. Default `"sine"`. |
+
+## AudioAlertsSettings
+
+Profile settings under `[audio.alerts]` controlling live audio alerts. Alerts run only while at least one stream is live or a recording is running and not paused, and never unmute a source automatically.
+
+| Field | Type | Description |
+|---|---|---|
+| `dead_mic_seconds` | integer | Seconds of continuous digital silence (`<= -119.5 dBFS` peak) on an active, unmuted microphone before raising a `dead_mic` alert. `0` turns this alert off. Default `10`; valid range `0` or `1` to `3600`. Default `10`. |
+| `silent_program_seconds` | integer | Seconds of continuous silence on the program mix before raising a `silent_program` alert. `0` turns this alert off. Default `30`; valid range `0` or `1` to `3600`. Default `30`. |
+| `talking_while_muted` | boolean | Warn when speech-like audio is heard on a muted microphone (`true` by default). Skips microphones with a push-to-talk hotkey, `follow_scene` microphones that are off air, and microphones muted on a break/BRB scene; ignores steady noise (fans, hum) and brief clicks (keyboards). Default `true`. |
 
 ## PanLaw
 
@@ -180,6 +192,15 @@ Reconnecting after the connection to the server drops.
 | `delay_seconds` | integer (optional) | Fixed seconds to wait before each attempt. When omitted, gaps grow from 2 s up to 30 s with small jitter. |
 | `enabled` | boolean |  Default `true`. |
 | `max_retries` | integer (optional) | Attempts before giving up (the stream then shows `failed`). When omitted, a stream that has been live keeps retrying network errors for up to 2 hours of continuous outage. |
+
+## CoverSettings
+
+What viewers see and hear while the program is covered (`cover`).
+
+| Field | Type | Description |
+|---|---|---|
+| `mute` | boolean | Mute every microphone in the program, the streams and the previews while covered. ISO files keep recording them. Default `true`. |
+| `scene` | string (optional) | The scene (an id) every canvas shows while covered, such as a "Be right back" scene. Absent: black. It can't show a screen, window or application source, directly or through scenes, groups or masks, because those may show what is being hidden. |
 
 ## DeveloperSettings
 

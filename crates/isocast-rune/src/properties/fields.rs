@@ -212,6 +212,36 @@ pub(super) fn properties(s: &App) -> El {
     body
 }
 
+/// A cue rather than a setting: the engine does it once and forgets it.
+fn after_countdown(s: &App) -> El {
+    let label = "When it ends, switch to";
+    let now = crate::cues::after_countdown(s, &s.arg);
+    let current = s.properties.cue.clone().unwrap_or_else(|| now.clone());
+    let mut options: Options = vec![(Value::Null, "Nothing".into())];
+    if let Some(setup) = s.session.setup.as_deref() {
+        options.extend(
+            setup
+                .scenes
+                .iter()
+                .map(|sc| (json!(sc.id), model::scene_name(sc).to_owned())),
+        );
+    }
+    let mut control = col().gap(4.).child(choice(
+        s,
+        "cue",
+        label,
+        &current,
+        options,
+        move |s, scene| {
+            s.properties.cue = (scene != now).then_some(scene);
+        },
+    ));
+    if !current.is_null() {
+        control.push_child(kit::muted("Happens once."));
+    }
+    line(label, control)
+}
+
 fn visible(s: &App, obj: &Value, key: &str) -> bool {
     if matches!(
         key,
@@ -238,6 +268,9 @@ fn visible(s: &App, obj: &Value, key: &str) -> bool {
 pub(super) fn append(s: &App, mut body: El, value: &Value, fields: &[Field]) -> El {
     for f in fields.iter().filter(|f| visible(s, value, &f.name)) {
         body = field(s, body, value, f, &f.name);
+        if f.name == "countdown_seconds" && !value[&f.name].is_null() {
+            body = body.child(after_countdown(s));
+        }
     }
     body
 }

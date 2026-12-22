@@ -407,6 +407,9 @@ pub fn bar(s: &App) -> El {
         },
         ready(s),
     ));
+    if let Some(cover) = crate::cover::tool(s) {
+        tools.push_child(cover);
+    }
     row()
         .key("transport")
         .role("toolbar")
@@ -543,6 +546,10 @@ fn summary(s: &App) -> (String, bool) {
         parts.insert(0, format!("The stream was cut off{at}. Start it again"));
         warn = true;
     }
+    if let Some(cover) = crate::cover::line(s) {
+        parts.insert(0, cover);
+        warn = true;
+    }
     if parts.is_empty() {
         parts.push(if session.setup.is_some() {
             format!("Records to {}", folder(s))
@@ -657,6 +664,18 @@ pub fn status(s: &App) -> El {
     if stream_on(s) && !matches!(label, "LIVE" | "RECONNECTING") {
         let (word, color) = stream.map_or(("CONNECTING", warning()), stream_badge);
         line.push_child(badge("status-stream", word, color, stream_info).help("Stream details"));
+    }
+    if crate::cover::on(s).is_some() {
+        line.push_child(
+            row()
+                .key("status-covered")
+                .h(18.)
+                .px(6.)
+                .center()
+                .radius(4.)
+                .fill(kit::solid_fill())
+                .child(kit::label("COVERED").font(CAPTION).color(kit::on_solid())),
+        );
     }
     if replay_on(s) {
         line.push_child(

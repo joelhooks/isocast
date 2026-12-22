@@ -83,6 +83,13 @@ pub(super) fn rows(setup: Option<&Setup>, catalogue: &Catalogue, current: &Hotke
             id,
         });
     };
+    for (action, label) in [
+        ("cover.toggle", "Cover or uncover"),
+        ("cover.on", "Cover"),
+        ("cover.off", "Uncover"),
+    ] {
+        add("Cover", action, json!({}), label.into());
+    }
     for group in ["Recording", "Streaming", "Replay Buffer"] {
         for action in catalogue.actions.iter().filter(|a| a.group == group) {
             let args = if action.id == "recording.marker" {

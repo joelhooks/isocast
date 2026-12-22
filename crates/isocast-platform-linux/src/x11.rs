@@ -643,6 +643,12 @@ pub struct Capture {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Capture {
+    pub(super) fn refresh(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
     pub(super) fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
@@ -682,6 +688,9 @@ pub(super) fn start(
             let period = Duration::from_secs_f64(1.0/f64::from(fps));
             let mut next = Instant::now();
             while !stop.load(Ordering::Acquire) {
+                // Uncover can wake the reader early, even at 1 fps. Start
+                // the next period at that read, without skipping a period.
+                next = next.min(Instant::now());
                 let timestamp = crate::system::now();
                 let mut frame = reader.frame()?;
                 hidden.store(!reader.share.mapped, Ordering::Relaxed);

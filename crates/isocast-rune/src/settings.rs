@@ -1,5 +1,6 @@
 //! Settings owns a local draft. Only Apply and OK edit the setup; stream keys
 //! have their own explicit save/remove commands and never enter a setup.
+mod cover;
 mod output;
 mod patch;
 mod stream;
@@ -13,6 +14,10 @@ use std::str::FromStr;
 use isocast_protocol::api::{Method, RequestPermissionsParams};
 use isocast_protocol::devices::{PermissionAction, PermissionKind, PermissionsReport};
 use isocast_protocol::hello::EngineOs;
+use isocast_protocol::mic_watch::{
+    AudioAlertsSettings, DEFAULT_DEAD_MIC_SECONDS, DEFAULT_SILENT_PROGRAM_SECONDS,
+    MAX_ALERT_SECONDS,
+};
 use isocast_protocol::{CanvasId, PanLaw, Setup, SourceKind};
 use rune::{El, ScrollSpec, col, el, row};
 
@@ -25,6 +30,7 @@ enum Page {
     Video,
     Audio,
     Stream,
+    Cover,
     General,
     Advanced,
 }
@@ -36,6 +42,7 @@ impl Page {
             Self::Video => "Video",
             Self::Audio => "Audio",
             Self::Stream => "Stream",
+            Self::Cover => "Cover",
             Self::General => "General",
             Self::Advanced => "Advanced",
         }
@@ -281,6 +288,7 @@ pub fn dialog(s: &App) -> Option<El> {
             Page::Video => video::view(s, d),
             Page::Audio => audio(s, d),
             Page::Stream => stream::view(s, d),
+            Page::Cover => cover::view(s, d),
             Page::General => general(s, d),
             Page::Advanced => advanced(s, d),
         };
@@ -449,6 +457,7 @@ fn rail(st: &State) -> El {
             .child(tab(Page::Audio))
             .child(heading("Broadcast"))
             .child(tab(Page::Stream))
+            .child(tab(Page::Cover))
             .child(heading("System"))
             .child(tab(Page::General))
             .child(link("Hotkeys", crate::hotkeys::open))
@@ -889,6 +898,83 @@ fn audio(s: &App, d: &Draft) -> El {
         )));
     }
     let audio = &d.setup.audio;
+    let alerts = audio.alerts;
+    let after = |key: &str, label: &str, seconds: u32, set: fn(&mut AudioAlertsSettings, u32)| {
+        row()
+            .center_y()
+            .gap(6.0)
+            .child(kit::muted("after"))
+            .child(units(
+                number(
+                    d,
+                    key,
+                    label,
+                    seconds,
+                    1..=MAX_ALERT_SECONDS,
+                    move |d, n| set(&mut d.setup.audio.alerts, n),
+                )
+                .w(64.0),
+                "s",
+            ))
+    };
+    let timed = |line: El, seconds: u32, field: El| {
+        if seconds > 0 {
+            line.justify_between().child(field)
+        } else {
+            line
+        }
+    };
+    let warn = group(
+        "Warn Me When",
+        [
+            toggle(
+                "alerts/talking",
+                "I talk into a muted mic",
+                alerts.talking_while_muted,
+                |d, on| d.setup.audio.alerts.talking_while_muted = on,
+            ),
+            timed(
+                toggle(
+                    "alerts/dead",
+                    "A mic has no sound at all",
+                    alerts.dead_mic_seconds > 0,
+                    |d, on| {
+                        d.setup.audio.alerts.dead_mic_seconds =
+                            if on { DEFAULT_DEAD_MIC_SECONDS } else { 0 }
+                    },
+                ),
+                alerts.dead_mic_seconds,
+                after(
+                    "alerts/dead-after",
+                    "Seconds without sound from a mic",
+                    alerts.dead_mic_seconds,
+                    |alerts, n| alerts.dead_mic_seconds = n,
+                ),
+            ),
+            timed(
+                toggle(
+                    "alerts/silent",
+                    "Viewers hear nothing",
+                    alerts.silent_program_seconds > 0,
+                    |d, on| {
+                        d.setup.audio.alerts.silent_program_seconds = if on {
+                            DEFAULT_SILENT_PROGRAM_SECONDS
+                        } else {
+                            0
+                        }
+                    },
+                ),
+                alerts.silent_program_seconds,
+                after(
+                    "alerts/silent-after",
+                    "Seconds of silence",
+                    alerts.silent_program_seconds,
+                    |alerts, n| alerts.silent_program_seconds = n,
+                ),
+            ),
+        ],
+    )
+    .child(hint("Only while you stream or record."));
     col()
         .child(group_with(
             "Audio Devices",
@@ -932,6 +1018,7 @@ fn audio(s: &App, d: &Draft) -> El {
                 PanLaw::Linear => "At half balance, the quieter side drops by 6 dB.",
             })),
         )
+        .child(warn)
 }
 
 fn device<'a>(

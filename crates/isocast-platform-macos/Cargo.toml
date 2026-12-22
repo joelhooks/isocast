@@ -212,5 +212,6 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
     "objc2-core-graphics",
     "objc2-core-media",
     "SCShareableContent",
+    "SCScreenshotManager",
     "SCStream",
 ] }

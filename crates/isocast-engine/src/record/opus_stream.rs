@@ -16,6 +16,7 @@ const FRAMES: usize = 480;
 const QUEUE: usize = super::mix::MONITOR_BURST;
 
 pub struct OpusPacket {
+    pub cover: u64,
     pub pts: Time,
     pub bytes: Arc<[u8]>,
 }
@@ -100,6 +101,7 @@ pub(super) fn watch<P: Platform>(
         let _close = Close(worker.clone());
         let mut tap = Some(tap);
         let mut pending = Vec::<f32>::with_capacity(FRAMES * 2);
+        let mut generation = source.cover().times();
         let mut beginning = Time::from_nanos(0);
         let mut expected = None;
         let mut output = [0u8; 4000];
@@ -130,7 +132,18 @@ pub(super) fn watch<P: Platform>(
                     continue;
                 }
             };
-            let Packet::Audio { samples, pts, .. } = packet else { continue };
+            let Packet::Audio { samples, pts, cover, .. } = packet else { continue };
+            if cover != source.cover().times() { continue; }
+            if generation != cover {
+                // Neither the tail of a partial input block nor Opus's
+                // lookahead may cross the mute boundary.
+                pending.clear();
+                if let Err(error) = encoder.reset_state() {
+                    isocast_diagnostics::diagnostic!("warn"; "program Opus reset failed: {error}");
+                    return;
+                }
+                generation = cover;
+            }
             // A lost input chunk creates a timestamp gap, never an ever-growing delay.
             if expected.is_some_and(|end: Time| (end.as_nanos() - pts.as_nanos()).abs() > 2_000_000) {
                 pending.clear();
@@ -147,7 +160,7 @@ pub(super) fn watch<P: Platform>(
                         return;
                     }
                 };
-                let packet = Arc::new(OpusPacket { pts: Time::from_nanos(beginning.as_nanos() - lookahead), bytes: output[..length].into() });
+                let packet = Arc::new(OpusPacket { cover, pts: Time::from_nanos(beginning.as_nanos() - lookahead), bytes: output[..length].into() });
                 if let Some(viewers) = worker.viewers.lock().as_mut() {
                     viewers.retain(|viewer| match viewer.tx.try_send(packet.clone()) {
                         Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,

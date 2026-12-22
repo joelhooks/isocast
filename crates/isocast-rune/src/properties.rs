@@ -43,6 +43,8 @@ pub struct State {
     // A field can temporarily hold "-", "1." or incomplete JSON. Only its
     // parsed value belongs in the draft; don't lose the user's spelling.
     inputs: BTreeMap<String, (String, Option<String>)>,
+    /// What the countdown switches to when it ends, once changed here.
+    cue: Option<Value>,
     saving: bool,
     picking: bool,
     error: String,
@@ -89,6 +91,7 @@ impl State {
     fn dirty(&self) -> bool {
         self.source != self.original
             || !self.renames.is_empty()
+            || self.cue.is_some()
             || self.item.as_ref().is_some_and(transform::Item::dirty)
             || self.inputs.values().any(|(_, error)| error.is_some())
     }
@@ -277,7 +280,16 @@ fn apply(s: &mut App, close: bool) {
             return;
         }
     };
+    let cue = s.properties.cue.clone();
+    let id = s.arg.clone();
+    let set_cue = move |s: &mut App| {
+        if let Some(scene) = &cue {
+            crate::cues::set_after_countdown(s, &id, scene);
+        }
+    };
     if patch == json!({}) {
+        set_cue(s);
+        s.properties.cue = None;
         if close {
             s.close_dialog();
         } else {
@@ -294,6 +306,10 @@ fn apply(s: &mut App, close: bool) {
     s.properties.saving = true;
     s.properties.error.clear();
     s.edit_then(patch, move |s, ok| {
+        // It may be the change that made it a countdown.
+        if ok {
+            set_cue(s);
+        }
         if s.dialog != "properties" || s.arg != id || s.properties.generation != generation {
             return;
         }

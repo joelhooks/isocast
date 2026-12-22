@@ -96,7 +96,41 @@ impl Daemon {
     /// One compact answer to "what is set up, what works, what is broken".
     pub(crate) fn overview(&self) -> Overview {
         let input = self.collect_overview_input();
-        build_overview(input)
+        let mut overview = build_overview(input);
+        overview.problems.extend(self.waiting_cue_problems());
+        overview
+            .problems
+            .extend(self.audio_alert_problems().into_iter().map(|p| Problem {
+                severity: ProblemSeverity::Warning,
+                location: p.location,
+                what: p.what,
+                fix: p.fix,
+            }));
+        if let Some(what) = self.lost_cues_warning() {
+            overview.problems.push(Problem {
+                severity: ProblemSeverity::Warning,
+                location: "cues".into(),
+                what,
+                fix: "Review cue_list.recent and use cue_set to set the missing cues again.".into(),
+            });
+        }
+        overview.cues = self.cues_status();
+        if self.cover.on() {
+            overview.cover = Some(self.cover.status());
+            overview.problems.push(Problem {
+                severity: ProblemSeverity::Warning,
+                location: "cover".into(),
+                what: "the program is covered: viewers don't see the scene on air".into(),
+                fix: "when the person says it is safe, call `cover` with {\"on\": false}".into(),
+            });
+        }
+        sort_problems(&mut overview.problems);
+        overview
+    }
+
+    fn waiting_cue_problems(&self) -> Vec<Problem> {
+        let state = self.state.read();
+        self.cue_problems(&state, state.setup.as_ref())
     }
 
     fn collect_overview_input(&self) -> OverviewInput {
@@ -284,7 +318,9 @@ impl Daemon {
 
         let had_setup_before = self.state.read().setup.is_some();
         let before_problems = if had_setup_before {
-            build_overview(self.collect_overview_input()).problems
+            let mut problems = build_overview(self.collect_overview_input()).problems;
+            problems.extend(self.waiting_cue_problems());
+            problems
         } else {
             Vec::new()
         };
@@ -347,6 +383,14 @@ impl Daemon {
             .cloned()
             .collect();
 
+        // Use the plan at commit, even if a cue fires or another edit
+        // arrives while we wait for touched sources to settle.
+        let after_problems = |input| {
+            let mut problems = build_overview(input).problems;
+            problems.extend(applied.problems);
+            sort_problems(&mut problems);
+            problems
+        };
         // Start (or reuse) the live engine if we have touched needed sources to
         // verify, keeping it warm for `ENGINE_IDLE` without disturbing what is
         // on air.
@@ -367,7 +411,7 @@ impl Daemon {
                         let mut input = self.collect_overview_input();
                         input.setup = Some(new_setup.clone());
                         input.revision = applied.revision;
-                        let all_after = build_overview(input).problems;
+                        let all_after = after_problems(input);
                         let (problems, resolved_problems, other_problems_count) =
                             partition_apply_problems(
                                 old_setup.is_some(),
@@ -461,7 +505,7 @@ impl Daemon {
                 input.engine = None;
                 input.levels = Vec::new();
                 input.sustained_silence = None;
-                let all_after = build_overview(input).problems;
+                let all_after = after_problems(input);
                 let (problems, resolved_problems, other_problems_count) = partition_apply_problems(
                     old_setup.is_some(),
                     &before_problems,
@@ -485,7 +529,7 @@ impl Daemon {
                     .unwrap_or_default();
                 let levels = input.levels.clone();
                 let on_air = input.scene.clone();
-                let all_after = build_overview(input).problems;
+                let all_after = after_problems(input);
                 let (problems, resolved_problems, other_problems_count) = partition_apply_problems(
                     old_setup.is_some(),
                     &before_problems,
@@ -585,6 +629,7 @@ impl Daemon {
         } else {
             plan(&state, change, &self.plugins, None)?
         };
+        let cue_problems = self.cue_problems(&state, planned.setup.as_ref());
         drop(state);
 
         if !is_local && let Some(new) = &planned.setup {
@@ -611,7 +656,9 @@ impl Daemon {
             .map(|e| e.sources.clone())
             .unwrap_or_default();
         let levels = input.levels.clone();
-        let problems = build_overview(input).problems;
+        let mut problems = build_overview(input).problems;
+        problems.extend(cue_problems);
+        sort_problems(&mut problems);
         Ok(ApplyChecked {
             applied: false,
             revision,
@@ -1340,6 +1387,8 @@ pub(crate) fn build_overview(input: OverviewInput) -> Overview {
         devices: compact_devices,
         permissions: perms,
         outputs,
+        cues: None,
+        cover: None,
         problems,
     }
 }
@@ -3793,6 +3842,12 @@ audio = ["beep"]
     }
 
     impl LiveEngine for StubEngine {
+        fn on_air_since(&self, _id: &str) -> Option<isocast_engine::Time> {
+            None
+        }
+        fn wait_covered(&self, _limit: Duration) -> isocast_engine::cover::CoverShown {
+            unreachable!()
+        }
         fn update(&self, _setup: &Setup, _revision: u64) -> Result<(), String> {
             Ok(())
         }

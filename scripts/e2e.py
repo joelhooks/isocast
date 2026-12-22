@@ -87,6 +87,7 @@ except ImportError:
 import hashlib
 import json
 import math
+import operator
 import os
 import platform
 import re
@@ -116,18 +117,23 @@ SCENARIOS = (
     "setup",
     "history_live",
     "record",
+    "iso_split_failure",
     "video_recovery",
     "iso",
     "split",
     "scenes",
     "scene_sound",
     "stream",
+    "cover",
+    "show_log",
     "vod_audio",
     "webrtc",
     "nle",
     "data",
     "plugin",
     "hotkeys",
+    "mic_watch",
+    "cues",
     "shutdown",
     "pause",
     "bug_report",
@@ -1492,6 +1498,79 @@ def scenario_video_recovery(e, cfg, evidence):
     evidence.update(live_incident=observed, final_incident=final, doctor=check)
 
 
+def scenario_iso_split_failure(e, cfg, evidence):
+    """A GPU timeout stops one ISO's pictures, but its audio keeps arriving."""
+    e.stop()
+    e.env["ISOCAST_TEST_ISO_TIMEOUT"] = "bars"
+    e.start()
+    cfg = setup(e.root, codec=cfg["recording"]["program"]["encoder"]["codec"], iso=True,
+                width=320, height=180, fps=30)
+    cfg["recording"]["folder"] = str(e.root / "fault-recordings")
+    cfg["scenes"].append({"id": "other", "name": "Other", "items": [
+        {"source": "bars2", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]})
+    e.apply(cfg)
+    watch = Watch(e, ["warning", "take_finished", "stopped"], stop_after="stopped")
+    try:
+        first = Path(e.rpc("start", {})["manifest"])
+        def writing():
+            files = (e.rpc("status").get("live") or {}).get("files", [])
+            return len(files) == 3 and all(f["frames"] >= 5 for f in files)
+        until(writing, description="both ISOs and program before the timeout")
+        e.rpc("marker", {"label": "one"})
+        triggered = time.monotonic()
+        e.rpc("debug_set", {"enabled": True})
+        def warnings():
+            return [v["message"] for v in watch.of("warning")
+                    if "bars:" in v["message"] and "GPU" in v["message"]]
+        until(warnings, 2, "live warning for the stopped ISO")
+        evidence["warning_ms"] = round((time.monotonic() - triggered) * 1000)
+        require(warnings()[0] in e.rpc("status")["engine"]["worker_errors"], warnings())
+        second = Path(e.rpc("split")["manifest"])
+        a = until(lambda: finished(first), 6, "first take finalized while bars has no video")
+        until(lambda: len(warnings()) == 2 and not e.rpc("status")["live"]["handover"], 4,
+              "failed ISO retried and second take ready")
+        e.rpc("marker", {"label": "two"})
+        e.rpc("switch_scene", {"scene": "other", "transition": {"kind": "cut"}})
+        evidence["pause"] = e.rpc("pause")
+        e.rpc("resume")
+        e.rpc("debug_set", {"enabled": False})
+        third = Path(e.rpc("split")["manifest"])
+        b = until(lambda: finished(second), 6, "second take finalized before Stop")
+        until(writing, description="bars writing again alongside the other outputs")
+        e.rpc("marker", {"label": "three"})
+        until(lambda: len(watch.of("take_finished")) == 2, 4, "two live take notifications")
+        e.rpc("stop")
+        c = until(lambda: finished(third), description="last take finalized")
+        require([v["take"] for v in watch.of("take_finished")[:2]] == [1, 2], watch.events)
+    finally:
+        watch.close()
+    require(a["status"] == b["status"] == "failed" and c["status"] == "complete",
+            f"wrong failure attribution: {[m.get('errors') for m in (a, b, c)]}")
+    require(len(b["pauses"]) == 1 and any(s["scene"] == "other" for s in b["scenes"]), b)
+    for m in (a, b):
+        incident, = m["video_recovery"]["incidents"]
+        require((incident["scope"], incident["owner_id"], incident["state"]) == ("output", "bars", "ended_early")
+                and any("GPU" in err for err in m["errors"]), m)
+    check_split_end(first, a, split_slots(a, b, 30), 30)
+    check_split_end(second, b, split_slots(b, c, 30), 30)
+    evidence.update(warnings=warnings(), frames=[])
+    for path, manifest, label in ((first, a, "one"), (second, b, "two"), (third, c, "three")):
+        require([m["label"] for m in manifest["markers"]] == [label], manifest)
+        frames = {}
+        for f in manifest["files"]:
+            # Failed-file drops include the missing tail through the cut.
+            # Only slots inside the actual movie count when decoding it.
+            tail = round((manifest["duration_seconds"] - f["start_offset_seconds"] - f["duration_seconds"]) * 30)
+            require(tail > 0 if path == first and f["source"] == "bars" else abs(tail) <= 1, f)
+            decoded = check_file(path.parent / f["path"], f["duration_seconds"], 30,
+                                 dropped=f["dropped_frames"] - head_slots(f) - max(tail, 0),
+                                 repeated=f.get("repeated_frames") or 0)
+            frames[f["source"]] = decoded["frames"]
+            require(frames[f["source"]] == f["frames"] > 0, f)
+        require(set(frames) == ({"bars2", "program"} if path == second else {"bars", "bars2", "program"}), frames)
+        evidence["frames"].append(frames)
+
+
 def scenario_iso(e, cfg, evidence):
     cfg["recording"]["iso"]["enabled"] = True
     e.apply(cfg)
@@ -1514,12 +1593,22 @@ def scenario_split(e, cfg, evidence):
     begins = datetime.datetime.fromisoformat(second["begins_at"]).timestamp()
     time.sleep(max(0, begins - time.time()) + 0.6)
     b = e.rpc("marker", {"label": "second"})
+    until(lambda: finished(Path(first["manifest"])), description="previous take finalized")
+    moved = e.rpc("marker", {"label": "closed take", "back_seconds": 5})
+    require(moved["take"] == 2 and moved["time_seconds"] == 0 and moved.get("note"),
+            f"backdate missed the start of the current take: {moved}")
     e.rpc("stop")
+    marks = e.rpc("show_get", {"show": a["show"]})["markers"]
+    require([(m["label"], list(m["clocks"])) for m in marks] ==
+            [("first", ["take-1"]), ("closed take", ["take-2"]), ("second", ["take-2"])],
+            f"each marker should belong to just its own take: {marks}")
     require(first["manifest"] != second["manifest"], "split reused first manifest")
     evidence["files"] = []
     for start, marker in ((first, a), (second, b)):
         path = Path(start["manifest"])
         m = until(lambda: finished(path), description="split finalization")
+        shifted = [x["time_seconds"] for x in m["markers"] if x["label"] == "closed take"]
+        require(shifted == ([0] if start == second else []), f"wrong manifest for backdate: {shifted}")
         require(marker["time_seconds"] > 0 and marker["time_seconds"] < m["duration_seconds"],
                 "marker is outside its take")
         require(any(x["label"] == marker["label"] and
@@ -1609,6 +1698,101 @@ def scenario_scene_sound(e, cfg, evidence):
         require(always > 0.02, f"{name}: the sound in no scene isn't heard: {heard}")
         require((scene > 0.02) == name.startswith("on air"), f"{name}: the scene's sound is wrong: {heard}")
     evidence["heard"] = heard
+    if evidence["capabilities"]["h264"]:
+        check_live_mix(e, evidence)
+
+
+def check_live_mix(e, evidence):
+    """A steady file under live additions and removals, on disk and over RTMP."""
+    cfg = setup(e.root, "h264", width=640, height=360, fps=30)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    cfg["stream"] = {"service": "custom", "server": f"rtmp://127.0.0.1:{port}/live",
+                     "video_bitrate_kbps": 3000, "audio_bitrate_kbps": 160, "keyframe_interval_seconds": 2}
+    cfg["recording"]["iso"] = {"enabled": False}
+    mix = ["music", "mic", "waiting", "zero"]
+    cfg["recording"]["program"]["audio"] = mix
+
+    def media(name, hz):
+        file = e.root / f"{name}.wav"
+        ffmpeg("-y", "-f", "lavfi", "-i", f"sine=frequency={hz}:sample_rate={RATE}:duration=30", "-ac", "2", file)
+        return {"id": name, "kind": "media", "files": [str(file)]}
+
+    # Distinguish a file waiting for its scene (no PCM yet) from a file
+    # delivering digital zero. Only the latter should warn at go-live.
+    cfg["sources"] = [cfg["sources"][0], media("music", 700), media("waiting", 900), media("zero", 0),
+                      {"id": "mic", "kind": "tone", "frequency": 400, "audio": {"gain_db": -24}}]
+    cfg["scenes"].append({"id": "later", "items": [{"source": "waiting"}]})
+    guests = [{"id": "mic2", "kind": "tone", "frequency": 1300, "audio": {"gain_db": -24}},
+              media("clip", 1700)]
+    e.apply(cfg)
+    listener, stream = cover_listener(e, "mix", port)
+    try:
+        start = e.rpc("start", {})
+        time.sleep(1)
+        live = e.rpc("stream_start")
+        notes = evidence["go_live_notes"] = live.get("notes", [])
+        silent = [note for note in notes if "digital silence" in note]
+        require(len(silent) == 1 and '"zero"' in silent[0] and not any("no audible source" in n for n in notes),
+                f"wrong go-live audio warnings: {notes}")
+        peaks = evidence["music_peaks_db"] = []
+        for _ in range(20):
+            time.sleep(0.05)
+            sources = {s["id"]: s for s in e.rpc("overview")["sources"]}
+            require("peak_db" not in sources["waiting"] and "rms_db" not in sources["waiting"],
+                    f"waiting input has a reading: {sources['waiting']}")
+            require(sources["zero"].get("peak_db") == -120, f"lost digital zero: {sources['zero']}")
+            peaks.append(sources["music"].get("peak_db"))
+        for guest in guests:
+            for add in (True, False):
+                patch = {"sources": [guest if add else {"id": guest["id"], "remove": True}],
+                         "recording": {"program": {"audio": mix + ([guest["id"]] if add else [])}}}
+                reply = e.rpc("apply_checked", {"revision": e.rpc("get")["revision"], "patch": patch, "pictures": False})
+                levels = {s["source"]: s for s in reply["levels"]}
+                require("waiting" not in levels and levels["zero"]["peak_db"] == -120,
+                        f"apply confused missing audio and zero: {levels}")
+                peaks.append(levels.get("music", {}).get("peak_db"))
+                time.sleep(1.4 if add else 1)
+        final = e.rpc("stream_stop")
+        e.rpc("stop")
+        listener.wait(timeout=10)
+    finally:
+        if listener.poll() is None:
+            listener.kill()
+            listener.wait(timeout=5)
+    path = Path(start["manifest"])
+    take = until(lambda: finished(path), description="live audio edits")
+    movie, record = manifest_file(path, take, "program")
+    require(all(p is not None and p > -40 for p in peaks), f"steady music lost its level: {peaks}")
+    require(not record["audio_dropouts"] and not final["audio_dropouts"], "audio lost during live mix edits")
+    # Seven full music cycles per 10 ms. Project onto both quadratures:
+    # a skipped or duplicated section changes phase even at full volume.
+    size = RATE // 100
+    results = evidence["live_mix"] = {}
+    for file in (movie, stream):
+        samples = pcm(file)
+
+        def tone(hz):
+            wave = [complex(math.cos(2 * math.pi * hz * i / RATE), math.sin(2 * math.pi * hz * i / RATE))
+                    for i in range(size)]
+            return [2 * sum(map(operator.mul, samples[i:i + size], wave)) / size
+                    for i in range(40 * size, len(samples) - 40 * size, size)]
+
+        music = tone(700)
+        reference = sum(music[:40]) / 40
+        require(len(music) > 400 and abs(reference) > 0.04, f"{file.name}: missing music")
+        error = max(abs(v / reference - 1) for v in music)
+        # Average out AAC noise over 100 ms. A one-sample slip at 700 Hz
+        # would change the complex amplitude by about 0.092.
+        drift = max(abs(sum(music[i:i + 10]) / (10 * reference) - 1) for i in range(0, len(music) - 9, 10))
+        step = max(abs(a - b) for a, b in zip(samples[40 * size:-40 * size], samples[40 * size + 1:-40 * size]))
+        results[file.name] = {"windows": len(music), "max_error": error, "drift": drift, "max_step": step}
+        require(error < 0.25 and drift < 0.05 and step < 0.055, f"audio discontinuity: {results}")
+        for hz in (1300, 1700):
+            guest = list(map(abs, tone(hz)))
+            require(max(guest) > 0.02 and max(guest[:30] + guest[-30:]) < 0.01,
+                    f"{file.name}: {hz} Hz did not join and leave")
 
 
 def check_constrained_baseline_file(path, label):
@@ -2034,6 +2218,709 @@ def scenario_stream(e, cfg, evidence):
     ffmpeg("-xerror", "-i", output, "-f", "null", "-")
     evidence.update(kbps=rates, keyframes=keyframes, stream=final)
 
+
+def scenario_show_log(e, cfg, evidence):
+    """Show log: stream-only markers, per-clock chapters (recording + RTMP with
+    different start times and a pause), and post-stream summary."""
+    can_stream = evidence["capabilities"]["h264"] or LINUX
+    w, h, fps = 640, 360, 30
+    codec = "h264" if can_stream else cfg["recording"]["program"]["encoder"]["codec"]
+    cfg = setup(e.root, codec, width=w, height=h, fps=fps)
+    cfg["sources"] = [
+        {"id": "dark", "kind": "color", "color": "#000000", "width": w, "height": h},
+        {"id": "mid", "kind": "color", "color": "#808080", "width": w, "height": h},
+        {"id": "bright", "kind": "color", "color": "#ffffff", "width": w, "height": h},
+        {"id": "tone", "kind": "tone"},
+    ]
+    cfg["scenes"] = [
+        {"id": "scene-dark", "name": "Opening", "items": [{"source": "dark",
+            "rect": {"x": 0, "y": 0, "width": w, "height": h}}]},
+        {"id": "scene-mid", "name": "Live Demo", "items": [{"source": "mid",
+            "rect": {"x": 0, "y": 0, "width": w, "height": h}}]},
+        {"id": "scene-bright", "name": "Wrap Up", "items": [{"source": "bright",
+            "rect": {"x": 0, "y": 0, "width": w, "height": h}}]},
+    ]
+    cfg["recording"]["iso"]["sources"] = []
+
+    port1 = None
+    if can_stream:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port1 = reservation.getsockname()[1]
+        cfg["stream"] = {
+            "service": "custom",
+            "server": f"rtmp://127.0.0.1:{port1}/live",
+            "video_bitrate_kbps": 1500,
+            "audio_bitrate_kbps": 128,
+            "width": w,
+            "height": h,
+            "keyframe_interval_seconds": 2,
+        }
+
+    e.apply(cfg)
+    e.rpc("switch_scene", {"scene": "scene-dark", "transition": {"kind": "cut"}})
+    e.rpc("engine", {"running": True})
+    time.sleep(0.5)
+
+    # Start recording first so take-1 and main stream have different start times.
+    started = e.rpc("start", {})
+    opening = e.rpc("marker", {"label": "First frame"})
+    require(opening.get("show") and opening.get("take") == 1,
+            f"the first marker after Start missed the show: {opening}")
+    time.sleep(2.5)
+
+    flv1 = e.root / "show_log_received.flv"
+    listener1 = None
+    log1 = None
+    try:
+        if can_stream:
+            log1 = open(e.root / "show_log_rtmp1.log", "wb")
+            listener1 = subprocess.Popen(
+                ["ffmpeg", "-nostdin", "-hide_banner", "-v", "warning",
+                 "-listen", "1", "-i", f"rtmp://127.0.0.1:{port1}/live/e2e",
+                 "-c", "copy", "-y", str(flv1)],
+                stdout=log1, stderr=log1,
+            )
+            time.sleep(0.5)
+            require(listener1.poll() is None, "show_log RTMP listener 1 failed to start")
+            e.rpc("stream_start")
+
+        time.sleep(4.0)
+        if can_stream:
+            before = e.rpc("status")["stream"]["frames_sent"]
+            live = e.rpc("show_get", {"show": opening["show"]})
+            sent = next(c["frames_sent"] for c in live["clocks"] if c["id"] == "main")
+            after = e.rpc("status")["stream"]["frames_sent"]
+            require(0 < before <= sent <= after, f"stale stream counters: {before} <= {sent} <= {after}")
+        marked = e.rpc("marker", {"label": "Kickoff highlight", "back_seconds": 1.5})
+        require(marked.get("take") == 1, f"recording marker missing take=1: {marked}")
+        require("show" in marked, f"marker missing show id: {marked}")
+        time.sleep(7.0)
+
+        e.rpc("switch_scene", {"scene": "scene-mid", "transition": {"kind": "cut"}})
+        time.sleep(5.5)
+        e.rpc("pause")
+        time.sleep(2.5)
+        e.rpc("resume")
+        time.sleep(5.5)
+
+        e.rpc("switch_scene", {"scene": "scene-bright", "transition": {"kind": "cut"}})
+        time.sleep(11.0)
+
+        e.rpc("stop")
+        if can_stream:
+            time.sleep(1.0)
+            e.rpc("stream_stop")
+            listener1.wait(timeout=15)
+    finally:
+        if listener1 is not None and listener1.poll() is None:
+            listener1.kill()
+            listener1.wait(timeout=5)
+        if log1 is not None:
+            log1.close()
+
+    manifest_path = Path(started["manifest"])
+    manifest = until(lambda: finished(manifest_path), description="show_log take finalization")
+    program_path = manifest_path.parent / manifest["files"][0]["path"]
+
+    def find_edges(path):
+        samples = video_samples(path, "null")
+        t1 = next((t for t, v in samples if v > 70), None)
+        t2 = next((t for t, v in samples if v > 190), None)
+        require(t1 is not None and t2 is not None, f"{path.name}: missing scene transitions")
+        return t1, t2
+
+    rec_t1, rec_t2 = find_edges(program_path)
+    summary = e.rpc("show_get")
+    require(summary["status"] == "finished", f"expected finished show: {summary['status']}")
+    require(summary["id"] == opening["show"] == marked["show"] and
+            [m["label"] for m in summary["markers"]] == ["First frame", "Kickoff highlight"],
+            f"expected both markers in the same show: {summary['markers']}")
+    require(len(summary["scenes"]) == 3, f"expected 3 scenes: {summary['scenes']}")
+
+    take_ch = e.rpc("show_chapters", {"clock": "take-1", "include": ["scenes"]})
+    require(take_ch["text"].startswith("00:00 Opening\n"), f"unexpected take chapters: {take_ch}")
+    take_by_label = {c["label"]: c["time_seconds"] for c in take_ch["chapters"]}
+    require(set(take_by_label) == {"Opening", "Live Demo", "Wrap Up"}, f"labels not scene names: {take_ch}")
+    tol = max(0.15, 4.0 / fps)
+    take_err1 = round((take_by_label["Live Demo"] - rec_t1) * 1000.0, 2)
+    take_err2 = round((take_by_label["Wrap Up"] - rec_t2) * 1000.0, 2)
+    require(abs(take_by_label["Live Demo"] - rec_t1) <= tol,
+            f"take Live Demo chapter {take_by_label['Live Demo']}s vs frame {rec_t1}s ({take_err1} ms)")
+    require(abs(take_by_label["Wrap Up"] - rec_t2) <= tol,
+            f"take Wrap Up chapter {take_by_label['Wrap Up']}s vs frame {rec_t2}s ({take_err2} ms)")
+    evidence["take_errors_ms"] = {"live_demo": take_err1, "wrap_up": take_err2}
+
+    if can_stream:
+        flv_t1, flv_t2 = find_edges(flv1)
+        stream_ch = e.rpc("show_chapters", {"clock": "main", "include": ["scenes"]})
+        require(stream_ch["text"].startswith("00:00 Opening\n"), f"unexpected stream chapters: {stream_ch}")
+        stream_by_label = {c["label"]: c["time_seconds"] for c in stream_ch["chapters"]}
+        stream_err1 = round((stream_by_label["Live Demo"] - flv_t1) * 1000.0, 2)
+        stream_err2 = round((stream_by_label["Wrap Up"] - flv_t2) * 1000.0, 2)
+        require(abs(stream_by_label["Live Demo"] - flv_t1) <= tol,
+                f"stream Live Demo chapter {stream_by_label['Live Demo']}s vs frame {flv_t1}s ({stream_err1} ms)")
+        require(abs(stream_by_label["Wrap Up"] - flv_t2) <= tol,
+                f"stream Wrap Up chapter {stream_by_label['Wrap Up']}s vs frame {flv_t2}s ({stream_err2} ms)")
+        # Stream started ~2.5s after recording, so Live Demo must be earlier on stream clock.
+        require(take_by_label["Live Demo"] - stream_by_label["Live Demo"] > 1.0,
+                f"take and stream clocks did not reflect different start times: {take_by_label} vs {stream_by_label}")
+        evidence["stream_errors_ms"] = {"live_demo": stream_err1, "wrap_up": stream_err2}
+
+        # Stream-only show: marker works without recording and has no `take`; <3 chapters omits text.
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port2 = reservation.getsockname()[1]
+        cfg["name"] = "Stream only"
+        cfg["stream"]["server"] = f"rtmp://127.0.0.1:{port2}/live"
+        flv2 = e.root / "show_log_stream_only.flv"
+        log2 = open(e.root / "show_log_rtmp2.log", "wb")
+        listener2 = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-v", "warning",
+             "-listen", "1", "-i", f"rtmp://127.0.0.1:{port2}/live/e2e",
+             "-c", "copy", "-y", str(flv2)],
+            stdout=log2, stderr=log2,
+        )
+        try:
+            time.sleep(0.5)
+            require(listener2.poll() is None, "show_log RTMP listener 2 failed to start")
+            # A bound, non-listening loopback port refuses the backup.
+            # Only the immediate caller may see its private address.
+            with socket.socket() as refused:
+                refused.bind(("127.0.0.1", 0))
+                server = f"rtmp://127.0.0.1:{refused.getsockname()[1]}/private-path?tag=private-query"
+                cfg["stream"]["destinations"] = [{"id": "backup", "service": "custom", "server": server}]
+                cfg["stream"]["reconnect"] = {"enabled": False}
+                e.apply(cfg)
+                partial = e.rpc("stream_start")
+            require(partial.get("failed") == ["backup"] and "private-path" in str(partial.get("notes")),
+                    "missing backup failure details in partial start reply")
+            time.sleep(2.0)
+            sm = e.rpc("marker", {"label": "Stream only highlight", "back_seconds": 0.5})
+            require("take" not in sm, f"stream-only marker must omit take: {sm}")
+            require("show" in sm, f"stream-only marker missing show: {sm}")
+            live = e.rpc("show_get", {"show": sm["show"]})
+            require(live["setup"] == cfg["name"], f"stale show header: {live['setup']}")
+            require(any("backup" in w["message"] for w in live["warnings"]) and "private-" not in str(live),
+                    "expected a sanitized backup warning in the live show")
+            row, = live["markers"]
+            require(sm["time_seconds"] == row["time_seconds"],
+                    f"stream-only marker changed clocks: {sm} vs {row}")
+            time.sleep(1.0)
+            e.rpc("stream_stop")
+            listener2.wait(timeout=15)
+        finally:
+            if listener2.poll() is None:
+                listener2.kill()
+                listener2.wait(timeout=5)
+            log2.close()
+
+        saved = e.rpc("show_get", {"show": sm["show"]})
+        journal = e.root / "setup" / "shows" / f"{sm['show']}.jsonl"
+        require("private-" not in str(saved) and "private-" not in journal.read_text(encoding="utf-8"),
+                "private backup address in saved show")
+        few = e.rpc("show_chapters")
+        require(few["text"] == "", f"expected empty text for <3 chapters: {few}")
+        require(any("at least 3 chapters" in n for n in few["notes"]), f"missing <3 chapters note: {few}")
+        listed = e.rpc("show_list")
+        require(len(listed["shows"]) >= 2, f"expected >=2 shows in show_list: {listed}")
+
+def host_ns():
+    """The engine's host clock, as manifests give it (`host_time_ns`)."""
+    if sys.platform == "darwin":
+        return time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+    return time.perf_counter_ns() if WINDOWS else time.monotonic_ns()
+
+
+COVER_SMALL = {False: (64, 36), True: (36, 64)}
+COVER_TONES = {"mic": 400, "mic-b": 900, "music": 1300, "mark": 1700}
+
+
+def cover_setup(root, codec, width, height, fps, ports=()):
+    """Three scenes told apart by the colour of their top quarter, over a
+    moving pattern and a white "secret" shown 400 ms late; a plain blue
+    cover; two
+    continuous "microphones" (a tone beeps 100 ms a second, so ten of each,
+    each 100 ms later than the last by its sync offset), one that beeps
+    (`mark`), and music that isn't a microphone."""
+    def at(y, h):
+        return {"x": 0, "y": height * y // 4, "width": width, "height": height * h // 4}
+    pattern = {"kind": "test_pattern", "width": width, "height": height, "fps": fps}
+    colors = {"live": "#c02020", "other": "#20a020", "third": "#c0a020", "brb": "#2040a0"}
+    cfg = setup(root, codec, width=width, height=height, fps=fps)
+    cfg["sources"] = [{"id": "bars", **pattern},
+                      {"id": "late", "kind": "color", "color": "#ffffff",
+                       "filters": [{"kind": "render_delay", "delay_ms": 400}]}]
+    cfg["sources"] += [{"id": f"{name}-color", "kind": "color", "color": color} for name, color in colors.items()]
+    audio = []
+    for name in ("mic", "mic-b"):
+        for i in range(10):
+            audio.append(f"{name}-{i}")
+            cfg["sources"].append({"id": audio[-1], "kind": "tone", "frequency": COVER_TONES[name],
+                                   "audio": {"offset_ms": i * 100}})
+    audio.append("mark")
+    cfg["sources"].append({"id": "mark", "kind": "tone", "frequency": COVER_TONES["mark"]})
+    if not LINUX:
+        music = root / "music.mov"
+        ffmpeg("-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=60", "-f", "lavfi",
+               "-i", f"sine=frequency={COVER_TONES['music']}:sample_rate={RATE}:duration=60",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-y", music)
+        audio.append("music")
+        cfg["sources"].append({"id": "music", "kind": "media", "files": [str(music)], "loop": True})
+    cfg["scenes"] = [{"id": name, "items": [
+        {"id": "top", "source": f"{name}-color", "rect": at(0, 1)},
+        {"source": "bars", "rect": at(1, 2)}, {"source": "late", "rect": at(3, 1)}]}
+        for name in ("live", "other", "third")]
+    cfg["scenes"].append({"id": "brb", "items": [{"source": "brb-color", "rect": at(0, 4)}]})
+    if "music" in audio:  # it plays while on air, so also under the cover
+        for scene in cfg["scenes"]:
+            scene["items"].append({"source": "music", "rect": {"x": 0, "y": 0, "width": 2, "height": 2}})
+    cfg["cover"] = {"scene": "brb"}
+    cfg["recording"]["program"]["audio"] = audio
+    cfg["recording"]["iso"] = {"enabled": False}
+    cfg["vertical"] = {"width": height, "height": width, "fps": fps, "follow_main": False,
+                       "recording": {"encoder": {"codec": codec}}}
+    if ports:
+        stream = {"service": "custom", "video_bitrate_kbps": 4000, "audio_bitrate_kbps": 160,
+                  "keyframe_interval_seconds": 2}
+        cfg["stream"] = {**stream, "server": f"rtmp://127.0.0.1:{ports[0]}/live"}
+        cfg["vertical"]["stream"] = {**stream, "server": f"rtmp://127.0.0.1:{ports[1]}/live"}
+    return cfg
+
+
+def cover_frames(path, vertical):
+    """Every frame of `path`, small, and its time."""
+    w, h = COVER_SMALL[vertical]
+    raw = ffmpeg("-i", path, "-map", "0:v:0", "-vf", f"scale={w}:{h}:flags=area", "-fps_mode", "passthrough",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-").stdout
+    size = w * h * 3
+    frames = [raw[i:i + size] for i in range(0, len(raw), size)]
+    rows = json.loads(command(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                               "frame=pts_time,pict_type", "-of", "json", path]).stdout)["frames"]
+    require(len(rows) == len(frames), f"{Path(path).name}: {len(rows)} frame times for {len(frames)} frames")
+    return [(float(row["pts_time"]), row["pict_type"], frame) for row, frame in zip(rows, frames)]
+
+
+def cover_mean(frame, vertical, box):
+    """The mean colour of `box` (fractions of the fitted picture)."""
+    w, h = COVER_SMALL[vertical]
+    top, tall = ((h - w * 9 / 16) / 2, w * 9 / 16) if vertical else (0, h)
+    x0, x1 = int(box[0] * w) + 1, int(box[2] * w) - 1
+    y0, y1 = int(top + box[1] * tall) + 1, int(top + box[3] * tall) - 1
+    pixels = [frame[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(y0, max(y1, y0 + 1)) for x in range(x0, x1)]
+    return tuple(sum(p[c] for p in pixels) / len(pixels) for c in range(3))
+
+
+def cover_far(a, b):
+    """How far apart two pictures are, at their worst value."""
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def cover_run(label, frames, vertical, black=False):
+    """The one run of covered frames in `frames`: their first and last index.
+    Covered means the whole picture is the cover, to compression noise."""
+    want = (0, 0, 0) if black else (0x20, 0x40, 0xA0)
+    plain = [i for i, (_, _, f) in enumerate(frames)
+             if max(abs(a - b) for a, b in zip(cover_mean(f, vertical, (0, 0, 1, 1)), want)) < 12]
+    require(plain, f"{label}: no covered frame")
+    still = frames[plain[len(plain) // 2]][2]
+    covered = [i for i, (_, _, f) in enumerate(frames) if cover_far(f, still) <= 14]
+    first, last = covered[0], covered[-1]
+    shown = sorted(set(range(first, last + 1)) - set(covered))
+    require(not shown, f"{label}: {len(shown)} frame(s) between the first and last covered one aren't: {shown[:9]} "
+                       f"of {first}..{last}, worst {max((cover_far(frames[i][2], still) for i in shown), default=0)}")
+    return first, last
+
+
+def cover_sound(path, windows=100):
+    """The amplitude of each tone in each hundredth of a second of `path`."""
+    samples, size = pcm(path), RATE // windows
+    tables = {name: ([math.cos(2 * math.pi * f * i / RATE) for i in range(size)],
+                     [math.sin(2 * math.pi * f * i / RATE) for i in range(size)])
+              for name, f in COVER_TONES.items()}
+    out = {name: [] for name in COVER_TONES}
+    for at in range(0, len(samples) - size + 1, size):
+        block = samples[at:at + size]
+        for name, (cos, sin) in tables.items():
+            out[name].append(2 * math.hypot(sum(map(operator.mul, block, cos)),
+                                            sum(map(operator.mul, block, sin))) / size)
+    return out
+
+
+def cover_listener(e, name, port):
+    output = e.root / f"{name}.flv"
+    log = open(e.root / f"{name}-listener.log", "wb")
+    process = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-v", "warning", "-listen", "1",
+                                "-i", f"rtmp://127.0.0.1:{port}/live/e2e", "-c", "copy", "-y", str(output)],
+                               stdout=log, stderr=log)
+    log.close()
+    return process, output
+
+
+def cover_jpeg(e, target="program", vertical=False):
+    """The newest frame of `target`, small."""
+    frame = e.rpc("frame", {"target": target, "timeout_ms": 1000})
+    w, h = COVER_SMALL[vertical]
+    return ffmpeg("-f", "mjpeg", "-i", "-", "-vf", f"scale={w}:{h}:flags=area", "-pix_fmt", "rgb24",
+                  "-f", "rawvideo", "-", data=base64.b64decode(frame["jpeg_base64"])).stdout
+
+
+def cover_plain(picture, want, vertical=False):
+    return max(abs(a - b) for a, b in zip(cover_mean(picture, vertical, (0, 0, 1, 1)), want)) < 12
+
+
+def scenario_cover(e, cfg, evidence):
+    """`cover` in the middle of a fade, in Studio Mode, with a second canvas
+    on a scene of its own, two streams and two program files; then uncovered
+    onto what was chosen meanwhile. Decoded, not trusted: every frame and
+    every hundredth of a second of sound."""
+    streams = evidence["capabilities"]["h264"] or LINUX
+    width, height, fps = evidence.get("cover_profile", (640, 360, 30))
+    ports = []
+    reservations = [socket.socket() for _ in range(2 if streams else 0)]
+    for reservation in reservations:
+        reservation.bind(("127.0.0.1", 0))
+        ports.append(reservation.getsockname()[1])
+    for reservation in reservations:
+        reservation.close()
+    cfg = cover_setup(e.root, cfg["recording"]["program"]["encoder"]["codec"], width, height, fps, ports)
+    refused = copy.deepcopy(cfg)
+    refused["sources"].append({"id": "screen", "kind": "display"})
+    refused["scenes"][3]["items"].append({"source": "screen", "visible": False,
+                                          "rect": {"x": 0, "y": 0, "width": 64, "height": 64}})
+    try:
+        e.apply(refused)
+        raise Failure("a cover scene with a (hidden) screen was accepted")
+    except RpcError as exc:
+        require("cover.scene" in str(exc) and "screen" in str(exc), f"unhelpful refusal: {exc}")
+    e.apply(cfg)
+    e.rpc("engine", {"running": True})
+    e.rpc("switch_scene", {"scene": "third", "canvas": "vertical", "transition": {"kind": "cut"}})
+    # Where the beeps fall on the host clock, to uncover in the middle of one.
+    path, manifest = take(e, 2)
+    record = manifest_file(path, manifest, "program")
+    marks = cover_sound(record[0])["mark"]
+    beat = manifest["host_time_ns"] + (record[1].get("start_offset_seconds") or 0) * 1e9 + 1e7 * next(
+        i for i, level in enumerate(marks) if level > max(marks) / 2 and i and marks[i - 1] < max(marks) / 2)
+    listeners = [cover_listener(e, name, port) for name, port in zip(("main", "vertical"), ports)]
+    watch = Watch(e, ["cover_changed", "scene_changed"])
+    try:
+        started = e.rpc("start", {})
+        if streams:
+            time.sleep(0.5)
+            require(all(p.poll() is None for p, _ in listeners), "RTMP listeners failed to start")
+            e.rpc("stream_start")
+            e.rpc("stream_start", {"canvas": "vertical"})
+        time.sleep(4)
+        e.rpc("preview", {"scene": "other"})
+        e.rpc("take", {"transition": {"kind": "fade", "duration_ms": 2000}})
+        time.sleep(1)
+        called = host_ns()
+        on = e.rpc("cover", {"on": True, "reason": ".env opened"})
+        returned = host_ns()
+        require(cover_plain(cover_jpeg(e), (0x20, 0x40, 0xA0)), "a program monitor still showed the scene")
+        snap = e.rpc("snapshot", {"width": 320})
+        w, h = COVER_SMALL[False]
+        png = ffmpeg("-f", "image2pipe", "-i", "-", "-vf", f"scale={w}:{h}:flags=area",
+                     "-pix_fmt", "rgb24", "-f", "rawvideo", "-", data=base64.b64decode(snap["png_base64"])).stdout
+        require(snap.get("scene") == "brb" and cover_plain(png, (0x20, 0x40, 0xA0)),
+                "the program snapshot and its cover scene disagree")
+        again = e.rpc("cover", {"on": True, "reason": "again"})
+        require(on["changed"] and not again["changed"] and again["cover"] == on["cover"]
+                and on["cover"]["reason"] == ".env opened" and on["cover"]["scene"] == "brb"
+                and len(on["cover"]["muted"]) == 21 and on.get("shown_after_ms") and not on.get("warnings"),
+                f"cover on answered {on}, then {again}")
+        # Everything a panicking person or an agent might do meanwhile.
+        revision = e.rpc("get")["revision"]
+        chosen = [e.rpc("switch_scene", {"scene": "third", "transition": {"kind": "fade", "duration_ms": 1500}}),
+                  e.rpc("switch_scene", {"scene": "live", "canvas": "vertical"})]
+        require(all(s.get("covered") and not s.get("transition") for s in chosen), f"covered switches: {chosen}")
+        named = e.rpc("apply", {"revision": revision, "patch": {"scenes": [{"id": "brb", "name": "Break"}]}})
+        e.rpc("history_undo")
+        e.rpc("history_restore", {"version": named["version"]})
+        require(next(s for s in e.rpc("get")["setup"]["scenes"] if s["id"] == "brb")["name"] == "Break",
+                "the restore while covered didn't apply")
+        muted = {"sources": [{"id": f"mic-b-{i}", "audio": {"muted": True}} for i in range(10)]
+                 + [{"id": "late", "color": "#000000"}]}  # the secret is put away
+        e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": muted})
+        status = e.rpc("status")
+        require(status["cover"]["on"] and status["scene"] == "third" and status["vertical_scene"] == "live", status)
+        # 50 ms into a beep, over two seconds on. A hosted runner can wake
+        # after the 100 ms beep has ended: aim at the next one then.
+        time.sleep(2)
+        while True:
+            time.sleep((beat - host_ns()) % 1e9 / 1e9 + 0.05)
+            off_called = host_ns()
+            if (off_called - beat) % 1e9 < 7e7:
+                break
+        off = e.rpc("cover", {"on": False})
+        require(off["changed"] and not off["cover"]["on"] and not off["cover"].get("muted"), off)
+        time.sleep(2)
+        final = [e.rpc("stream_stop", params) for params in ({}, {"canvas": "vertical"})] if streams else []
+        e.rpc("stop")
+        for process, _ in listeners:
+            process.wait(timeout=10)
+        require([c["cover"]["on"] for c in watch.of("cover_changed")] == [True, False], watch.events)
+    finally:
+        watch.close()
+        for process, _ in listeners:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    path = Path(started["manifest"])
+    manifest = until(lambda: finished(path), description="covered take")
+    zero = manifest["host_time_ns"]
+    require(len(manifest["covers"]) == 1 and abs(manifest["covers"][0]["start_seconds"] - (called - zero) / 1e9) < 0.05
+            and abs(manifest["covers"][0]["end_seconds"] - (off_called - zero) / 1e9) < 0.05, manifest.get("covers"))
+    # A frame's length, and the frames the engine may have in flight.
+    # (a hosted GPU stalls for longer, and drops what it missed).
+    frame, slack = 1 / fps, (12 if loss_limit(evidence) else 4) / fps
+    call, back, uncall = ((t - zero) / 1e9 for t in (called, returned, off_called))
+    measured = evidence["cover"] = {"shown_after_ms": on["shown_after_ms"], "call_ms": (returned - called) / 1e6}
+    evidence["files"] = []
+    cuts = {}
+    for source, vertical in (("program", False), ("vertical-program", True)):
+        record = next(f for f in manifest["files"] if f["source"] == source)
+        require(record["audio_dropouts"] == 0, f"{source}: lost sound")
+        require(loss_limit(evidence) or record["dropped_frames"] == 0, f"{source}: dropped {record['dropped_frames']}")
+        file, _ = manifest_file(path, manifest, source)
+        evidence["files"].append(str(file))
+        offset = record.get("start_offset_seconds") or 0
+        frames = [(at + offset, kind, picture) for at, kind, picture in cover_frames(file, vertical)]
+        first, last = cover_run(source, frames, vertical)
+        cut, end = frames[first][0], frames[last + 1][0]
+        cuts[source] = (cut, end)
+        measured[source] = {"cut_after_call_ms": (cut - call) * 1e3, "frames_covered": last - first + 1,
+                            "uncovered_after_call_ms": (end - uncall) * 1e3}
+        require(cut <= back and abs(cut - call) <= slack, f"{source}: covered from {cut:.3f} s, called at {call:.3f}, "
+                                                          f"returned at {back:.3f}")
+        require(uncall - frame <= end <= uncall + slack, f"{source}: uncovered at {end:.3f} s, asked at {uncall:.3f}")
+        # Cut from the middle of the fade, back to the scene chosen since.
+        top = (0, 0, 1, 0.25)
+        before, after = (cover_mean(frames[i][2], vertical, top) for i in (first - 1, last + 1))
+        measured[source].update(before=before, after=after)
+        if not vertical:
+            require(before[0] > 60 and before[1] > 60, f"the cover didn't interrupt the fade: {before}")
+        want = (0xC0, 0x20, 0x20) if vertical else (0xC0, 0xA0, 0x20)
+        require(max(abs(a - b) for a, b in zip(after, want)) < 16, f"{source} came back as {after}, not {want}")
+        # A render delay must not replay the picture that was hidden.
+        secret = [max(cover_mean(picture, vertical, (0, 0.75, 1, 1))) for _, _, picture in frames]
+        require(secret[first - 1] > 200, f"{source}: the secret wasn't there to hide: {secret[first - 1]}")
+        require(max(secret[last + 1:]) < 40, f"{source}: what was hidden came back with the scene for "
+                                             f"{sum(s > 40 for s in secret[last + 1:])} frame(s)")
+        sound = cover_sound(file)
+        shift = offset
+        for name, levels in sound.items():
+            if name == "music" and LINUX:
+                continue
+            # The microphones are quiet for the third of the take that is covered.
+            loud = statistics.median(levels) if name == "music" else max(levels)
+            # A beep's edge spreads up to 5% of another tone into this one.
+            heard = [i for i, level in enumerate(levels) if level > loud * 0.1]
+            times = [i / 100 + shift for i in heard]
+            covered = [t for t in times if call - 0.15 < t < uncall - 0.03]
+            if name == "music":
+                require(min(levels[20:-20]) > loud * 0.5, f"{source}: the music was cut too")
+                continue
+            require(not covered, f"{source}: {name} is in the mix while covered, at {covered[:5]}")
+            quiet_from = max(t for t in times if t < uncall - 0.03) + 0.01
+            measured[source][f"{name}_silent_after_call_ms"] = (quiet_from - call) * 1e3
+            later = [t for t in times if t >= uncall - 0.03]
+            if name == "mic-b":
+                require(not later, f"{source}: {name}, muted meanwhile, came back at {later[:5]}")
+            else:
+                # What a microphone heard while covered stays out even where
+                # its sync offset places it later: `mic` is heard again from
+                # the first beep made after that.
+                latest = 0.03 if name == "mark" else 1.1
+                require(later and uncall - 0.025 <= later[0] <= uncall + latest,
+                        f"{source}: {name} came back at {later[:1]}, not {uncall:.3f}")
+                measured[source][f"{name}_back_after_call_ms"] = (later[0] - uncall) * 1e3
+    for (_, file), (source, vertical), sent in zip(listeners, (("program", False), ("vertical-program", True)), final):
+        require(sent["state"] == "offline" and not sent.get("last_error"), sent)
+        frames = cover_frames(file, vertical)
+        first, last = cover_run(f"{source}'s stream", frames, vertical)
+        # The two share the canvas's first covered frame, so its clock.
+        shift = cuts[source][0] - frames[first][0]
+        newest = frames[first - 1][0] + shift
+        measured[f"{source} stream"] = {"last_uncovered_after_call_ms": (newest - call) * 1e3,
+                                        "never_sent_ms": (frames[first][0] - frames[first - 1][0] - frame) * 1e3,
+                                        "first_covered": frames[first][1], "frames_covered": last - first + 1}
+        require(frames[first][1] == "I", f"{source}'s stream: the cover is predicted from what it hides")
+        # Pictures wait for the mix, 200 ms behind: those were never sent.
+        require(newest < call - 0.1, f"{source}'s stream sent a frame from {newest - call:+.3f} s of the call, "
+                                     "which was still waiting then")
+        sound = cover_sound(file)
+        audio = json.loads(command(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                    "packet=pts_time", "-of", "json", file]).stdout)["packets"]
+        # By packet: those the cover kept from being sent leave a gap.
+        times = [float(p["pts_time"]) + shift for p in audio]
+        gap = max(b - a for a, b in zip(times, times[1:])) - 1024 / RATE
+        measured[f"{source} stream"]["sound_never_sent_ms"] = gap * 1e3
+        require(gap < 0.15, f"{source}'s stream: {gap:.3f} s of sound missing")
+        for name in ("mic", "mic-b", "mark"):
+            loud = max(sound[name])
+            heard = [times[i * RATE // 100 // 1024] + (i * RATE // 100 % 1024) / RATE
+                     for i, level in enumerate(sound[name]) if level > loud * 0.1]
+            # Quiet from 200 ms before the call. The decoder lays the end of
+            # the last packet sent over the first one after the gap (21 ms).
+            covered = [t for t in heard if call - 0.15 < t < uncall - 0.03]
+            require(not covered, f"{source}'s stream has {name} while covered, at {covered[:5]}")
+            measured[f"{source} stream"][f"{name}_silent_after_call_ms"] = (
+                max(t for t in heard if t < uncall - 0.03) + 0.01 - call) * 1e3
+    check_cover_offset(e, beat, evidence)
+    check_cover_edges(e, evidence)
+    check_cover_delay(e, evidence)
+
+
+def check_cover_offset(e, beat, evidence):
+    """Queue a real beep before On, due after Off at its old offset."""
+    def delay(ms):
+        e.rpc("apply", {"revision": e.rpc("get")["revision"],
+                        "patch": {"sources": [{"id": "mark", "audio": {"offset_ms": ms}}]}})
+
+    delay(1500)
+    started = e.rpc("start", {})
+    # Leave room for an earlier delayed beep, then cover 300 ms after
+    # the one under test. All tones share the engine's one-second grid.
+    earliest = host_ns() + 2.2e9
+    pulse = earliest + (beat - earliest) % 1e9
+    try:
+        time.sleep(max(0, (pulse + 0.3e9 - host_ns()) / 1e9))
+        e.rpc("cover", {"on": True})
+        delay(0)
+        time.sleep(0.5)
+        e.rpc("cover", {"on": False})
+        time.sleep(1.7)
+    finally:
+        e.rpc("stop")
+        e.rpc("cover", {"on": False})
+    path = Path(started["manifest"])
+    manifest = until(lambda: finished(path), description="covered sync edit")
+    for name in ("program", "vertical-program"):
+        file, record = manifest_file(path, manifest, name)
+        levels = cover_sound(file)["mark"]
+        t = (pulse - manifest["host_time_ns"]) / 1e9 - (record.get("start_offset_seconds") or 0)
+
+        def peak(at):
+            i = round((t + at) * 100)
+            return max(levels[i - 5:i + 15])
+
+        before, fresh, private = peak(-0.5), peak(1), peak(1.5)
+        evidence["cover"][name]["sync_edit"] = {"before": before, "fresh": fresh, "queued": private}
+        require(min(before, fresh) > 0.2, f"{name}: a control beep was lost: {before}, {fresh}")
+        require(private < min(before, fresh) * 0.1, f"{name}: pre-cut beep escaped after sync edit: {private}")
+
+
+def check_cover_delay(e, evidence):
+    """A scene's old delay textures must not become part of its new cover art."""
+    cfg = e.rpc("get")["setup"]
+    live = next(s for s in cfg["scenes"] if s["id"] == "live")
+    live["filters"] = [{"kind": "render_delay", "delay_ms": 500}]
+    live["items"] = [{"source": "live-color", "rect": {"x": 0, "y": 0, "width": cfg["canvas"]["width"],
+                                                       "height": cfg["canvas"]["height"]}}]
+    e.apply(cfg)
+    e.rpc("switch_scene", {"scene": "live", "transition": {"kind": "cut"}})
+    started = e.rpc("start", {})
+    try:
+        until(lambda: cover_plain(cover_jpeg(e), (0xc0, 0x20, 0x20)), 5, "red on the delayed scene")
+        time.sleep(0.6)
+        # Same scene id, same filter slot, entirely different contents.
+        live["items"][0]["source"] = "brb-color"
+        cfg["cover"] = {"scene": "live"}
+        e.apply(cfg)
+        e.rpc("cover", {"on": True})
+        shown = host_ns()
+        time.sleep(0.8)
+        live["items"][0]["source"] = "other-color"
+        e.apply(cfg)  # replacing art while already covered is another cut
+        edited = host_ns()
+        time.sleep(0.8)
+    finally:
+        e.rpc("stop")
+        e.rpc("cover", {"on": False})
+    path = Path(started["manifest"])
+    manifest = until(lambda: finished(path), description="delayed cover take")
+    file, record = manifest_file(path, manifest, "program")
+    start = manifest["host_time_ns"] + (record.get("start_offset_seconds") or 0) * 1e9
+    frames = [(start + at * 1e9, f) for at, _, f in cover_frames(file, False)]
+    require(any(cover_plain(f, (0xc0, 0x20, 0x20)) for _, f in frames), "no red delay history")
+    first = [f for at, f in frames if shown < at < edited - 0.1e9]
+    require(first and all(cover_plain(f, (0x20, 0x40, 0xa0)) or cover_plain(f, (0, 0, 0)) for f in first)
+            and cover_plain(first[-1], (0x20, 0x40, 0xa0)), "old live picture in the cover delay")
+    changed = [f for at, f in frames if at > edited + 0.25e9]
+    require(changed and all(cover_plain(f, (0x20, 0xa0, 0x20)) for f in changed), "old cover art after edit")
+    evidence["cover"].update(delay_entry_frames=len(first), delay_edit_frames=len(changed))
+
+
+def check_cover_edges(e, evidence):
+    """With nothing running; a new engine, take, collection and setup while
+    covered; and a crash."""
+    blue, black = (0x20, 0x40, 0xA0), (0, 0, 0)
+    e.rpc("engine", {"running": False})
+    until(lambda: not e.rpc("status").get("engine"), 20, "the engine to stop")
+    on = e.rpc("cover", {"on": True})
+    require(on["changed"] and "shown_after_ms" not in on and not on.get("warnings"), f"idle cover: {on}")
+    kept = e.root / "setup.cover.json"
+    require(kept.is_file(), "the cover isn't kept for a crash")
+    e.rpc("engine", {"running": True})
+    require(cover_plain(cover_jpeg(e), blue), "an engine started while covered shows the program")
+    # Another collection, back, and a scene switch: poll the program all the while.
+    e.rpc("library_create", {"kind": "collection", "name": "Second", "copy_of": e.rpc("status")["collection"]["id"]})
+    first = e.rpc("status")["collection"]["id"]
+    seen = []
+    stop = threading.Event()
+
+    def poll():
+        while not stop.is_set():
+            try:
+                seen.append(cover_jpeg(e))
+            except RpcError:
+                pass
+    poller = threading.Thread(target=poll)
+    poller.start()
+    try:
+        for collection in ("second", first, "second"):
+            e.rpc("library_switch", {"collection": collection})
+            e.rpc("switch_scene", {"scene": "live"})
+            time.sleep(0.4)
+        blues = len(seen)
+        # Its cover scene taken away: black, never what is under it.
+        live = e.rpc("get")
+        without = live["setup"]
+        without["scenes"] = [s for s in without["scenes"] if s["id"] != "brb"]
+        try:
+            e.apply(without)
+            raise Failure("deleting the cover's scene alone was accepted")
+        except RpcError as exc:
+            require("cover.scene" in str(exc), exc)
+        del without["cover"]
+        e.apply(without)
+        time.sleep(0.6)
+    finally:
+        stop.set()
+        poller.join()
+    require(blues > 3 and all(cover_plain(p, blue) for p in seen[:blues - 1]), "a collection switch uncovered it")
+    require(all(cover_plain(p, blue) or cover_plain(p, black) for p in seen) and cover_plain(seen[-1], black),
+            "deleting the cover scene uncovered it")
+    # Killed while covered: covered when it comes back, from the first frame.
+    before = e.rpc("status")["cover"]
+    e.process.kill()
+    e.process.wait(timeout=10)
+    e.start()
+    after = e.rpc("status")["cover"]
+    require(after["on"] and after["since"] == before["since"] and "stopped" in after.get("note", ""), after)
+    path, manifest = take(e, 2)
+    frames = cover_frames(manifest_file(path, manifest, "program")[0], False)
+    shown = [i for i, (_, _, f) in enumerate(frames) if not cover_plain(f, black)]
+    require(not shown, f"after a crash the take shows frames {shown[:9]}")
+    require(manifest["covers"][0]["start_seconds"] == 0 and manifest["covers"][0]["end_seconds"] is None,
+            manifest["covers"])
+    e.rpc("cover", {"on": False})
+    require(not kept.exists(), "uncovering left the kept cover behind")
+    e.rpc("engine", {"running": True})
+    until(lambda: not cover_plain(cover_jpeg(e), black), 5, "the program to come back")
+    evidence["cover"].update(polled=len(seen), crash_take_frames=len(frames))
 
 def scenario_vod_audio(e, cfg, evidence):
     """Receive both AAC streams over one loopback connection, including after a reconnect."""
@@ -2513,6 +3400,127 @@ def scenario_plugin(e, cfg, evidence):
     evidence["gain_delta_db"] = delta
 
 
+def scenario_mic_watch(e, cfg, evidence):
+    """Mic watch: silent_program raises while recording, clears on audio return,
+    pause, setting disable, and stop; never fires while idle; non-mic sources
+    never raise talking_while_muted or dead_mic."""
+    cfg["audio"] = {
+        "alerts": {
+            "talking_while_muted": True,
+            "dead_mic_seconds": 2,
+            "silent_program_seconds": 2,
+        }
+    }
+    # One unmuted tone attenuated below -80 dBFS (silent program), plus a muted
+    # second tone that must never be treated as a microphone.
+    cfg["sources"] = [s for s in cfg["sources"] if s["id"] != "tone"] + [
+        {
+            "id": "tone",
+            "kind": "tone",
+            "audio": {"gain_db": -60.0},
+            "audio_filters": [{"kind": "gain", "gain_db": -30.0}],
+        },
+        {
+            "id": "music",
+            "kind": "tone",
+            "frequency": 660,
+            "audio": {"muted": True},
+        },
+    ]
+    cfg["recording"]["program"]["audio"] = ["tone", "music"]
+    e.apply(cfg)
+
+    watch = Watch(e, ["audio_alert"])
+    try:
+        # While idle (engine warm in preview, not recording), alerts stay quiet.
+        time.sleep(2.6)
+        require(not watch.of("audio_alert"),
+                f"audio_alert fired while idle: {watch.of('audio_alert')}")
+        require(not e.rpc("status").get("audio_alerts"),
+                "status.audio_alerts must be empty while idle")
+
+        # Start recording: silent_program raises after ~2 s; non-mic sources stay quiet.
+        e.rpc("start", {})
+        until(lambda: any(
+            ev["kind"] == "silent_program" and ev["state"] == "raised"
+            for ev in watch.of("audio_alert")
+        ), seconds=8, description="silent_program raised")
+        alerts = e.rpc("status").get("audio_alerts", [])
+        require(any(a["kind"] == "silent_program" and a["source"] == "program" for a in alerts),
+                f"status.audio_alerts missing silent_program: {alerts}")
+        require(all(ev["kind"] == "silent_program" for ev in watch.of("audio_alert")),
+                f"non-mic source raised a mic alert: {watch.of('audio_alert')}")
+
+        logged = [a for a in e.rpc("show_get")["alerts"] if a["kind"] == "audio_alert"]
+        require([a["data"]["kind"] for a in logged] == ["silent_program"],
+                f"expected one silent program alert in the show: {logged}")
+
+        # Pausing clears immediately and suppresses alerts while paused.
+        e.rpc("pause")
+        until(lambda: len(watch.of("audio_alert")) >= 2
+              and watch.of("audio_alert")[-1]["state"] == "cleared",
+              seconds=4, description="silent_program cleared on pause")
+        require(not e.rpc("status").get("audio_alerts"),
+                "status.audio_alerts must clear on pause")
+        count_paused = len(watch.of("audio_alert"))
+        time.sleep(2.5)
+        require(len(watch.of("audio_alert")) == count_paused,
+                f"alert fired while paused: {watch.of('audio_alert')[count_paused:]}")
+
+        # Resuming raises again after ~2 s; disabling the setting clears immediately.
+        e.rpc("resume")
+        until(lambda: len(watch.of("audio_alert")) > count_paused
+              and watch.of("audio_alert")[-1]["state"] == "raised",
+              seconds=8, description="silent_program raised after resume")
+        rev = e.rpc("get")["revision"]
+        e.rpc("apply", {
+            "revision": rev,
+            "patch": {"audio": {"alerts": {"silent_program_seconds": 0}}},
+        })
+        until(lambda: watch.of("audio_alert")[-1]["state"] == "cleared",
+              seconds=4, description="silent_program cleared on setting disable")
+
+        # Re-enabling raises again; stopping while alert is up clears immediately.
+        rev = e.rpc("get")["revision"]
+        e.rpc("apply", {
+            "revision": rev,
+            "patch": {"audio": {"alerts": {"silent_program_seconds": 2}}},
+        })
+        count_reenabled = len(watch.of("audio_alert"))
+        until(lambda: len(watch.of("audio_alert")) > count_reenabled
+              and watch.of("audio_alert")[-1]["state"] == "raised",
+              seconds=8, description="silent_program raised after re-enable")
+        e.rpc("stop")
+        until(lambda: watch.of("audio_alert")[-1]["state"] == "cleared",
+              seconds=4, description="silent_program cleared on stop")
+        require(not e.rpc("status").get("audio_alerts"),
+                "status.audio_alerts must clear on stop")
+        evidence["events"] = watch.of("audio_alert")
+    finally:
+        watch.close()
+
+    # The only audible input follows the main scene. With Cover's mic mute
+    # disabled, a silent break without that input is still intentional.
+    tone = next(s for s in cfg["sources"] if s["id"] == "tone")
+    tone["audio"] = {"follow_scene": True}
+    del tone["audio_filters"]
+    cfg["scenes"][0]["items"].append({"source": "tone"})
+    cfg["scenes"].append({"id": "brb", "items": []})
+    cfg["cover"] = {"scene": "brb", "mute": False}
+    e.apply(cfg)
+    e.rpc("start", {})
+    try:
+        e.rpc("cover", {"on": True})
+        time.sleep(2.6)
+        alerts = [a for a in e.rpc("show_get")["alerts"] if a["kind"] == "audio_alert"]
+        require(not alerts and not e.rpc("status").get("audio_alerts"),
+                f"the hidden scene caused an alert: {alerts}")
+        evidence["covered_alerts"] = alerts
+    finally:
+        e.rpc("cover", {"on": False})
+        e.rpc("stop")
+
+
 def scenario_hotkeys(e, cfg, evidence):
     # A 0.0.8 profile with a binding of the retired editor (timeline.retake):
     # it loads disabled, and the first edit still works and drops it.
@@ -2577,6 +3585,234 @@ def scenario_hotkeys(e, cfg, evidence):
     evidence["focused_markers"] = len(manifest["markers"])
     evidence["focused_pauses"] = manifest["pauses"]
     evidence["files"] = check_take(Path(started["manifest"]), manifest, evidence=evidence)
+
+
+def scenario_cues(e, cfg, evidence):
+    """The engine takes the show from Starting soon to Live by itself when the countdown on
+    screen hits 0:00, once, unless someone moved on, held the cues or took the scene away."""
+    width, height, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    length = 3
+    full = {"x": 0, "y": 0, "width": width, "height": height}
+    cfg["sources"] = [{"id": name, "kind": "color", "color": color, "width": width, "height": height}
+                      for name, color in (("black", "#000000"), ("white", "#ffffff"), ("gray", "#808080"))]
+    cfg["sources"] += [{"id": "tone", "kind": "tone"},
+                       {"id": "countdown", "name": "Countdown", "kind": "text", "countdown_seconds": length, "size": 24}]
+    def scene(sid, name, *sources):
+        return {"id": sid, "name": name, "items": [
+            {"source": s, "rect": full if s != "countdown" else {"x": 0, "y": 0, "width": width // 8, "height": height // 8}}
+            for s in sources]}
+    cfg["scenes"] = [scene("brb", "Be right back", "gray"), scene("starting", "Starting soon", "black", "countdown"),
+                     scene("live", "Live", "white")]
+    cfg["recording"]["iso"]["sources"] = []
+    cfg["cover"] = {"scene": "starting"}
+    e.apply(cfg)
+
+    def go_live(**extra):
+        return {"cues": [{"id": "go-live", "when": {"countdown_ends": "countdown"},
+                          "do": {"action": "scene.switch", "args": {"scene": "live"}}}], "by": "e2e", **extra}
+
+    # The whole plan in words, setting nothing.
+    plan = e.rpc("cue_set", {**go_live(), "dry_run": True})
+    evidence["plan"] = plan["text"]
+    require('When the countdown in "Starting soon" ends' in plan["text"]
+            and 'switch to "Live"' in plan["text"], f"the plan doesn't read back: {plan['text']}")
+    require(not e.rpc("cue_list")["cues"], "a dry run set a cue")
+    unmute = {"id": "open-mic", "when": {"after_seconds": 60},
+              "do": {"action": "audio.unmute", "args": {"source": "tone"}}}
+    words = e.rpc("cue_set", {"dry_run": True, "cues": [unmute]})["text"]
+    require('unmute "tone"' in words, f"an unnamed source should use its displayed id: {words}")
+    for bad, field in (({"action": "scene.switch", "args": {"scene": "lve"}}, "cues[0].do.args.scene"),
+                       ({"action": "streaming.start"}, "cues[0].do.action"),
+                       ({"action": "library_delete"}, "cues[0].do.action")):
+        try:
+            e.rpc("cue_set", {"cues": [{"id": "bad", "when": {"after_seconds": 5}, "do": bad}]})
+        except RpcError as exc:
+            require(field in str(exc), f"{bad}: the error doesn't name {field}: {exc}")
+        else:
+            raise Failure(f"a cue took {bad}")
+
+    watch = Watch(e, ["cue_fired", "cue_skipped", "scene_changed", "warning"])
+    started = e.rpc("start", {})
+    air = lambda sid: e.rpc("switch_scene", {"scene": sid, "transition": {"kind": "cut"}})
+    over = lambda: watch.of("cue_fired") + watch.of("cue_skipped")
+    def settle(count, what):
+        until(lambda: len(over()) >= count, length * 2 + 10, what)
+        time.sleep(0.3)
+        require(len(over()) == count, f"{what}: {over()}")
+        return e.rpc("cue_list")["recent"][-1]
+    try:
+        # It fires as the countdown ends. The countdown starts again when its
+        # scene leaves the air and comes back, and the cue follows it.
+        e.rpc("cue_set", go_live())
+        air("starting")
+        time.sleep(1)
+        air("brb")
+        time.sleep(0.5)
+        shown = air("starting")
+        waiting = until(lambda: next((c for c in e.rpc("cue_list")["cues"] if c["state"] == "scheduled"), None),
+                        description="a running countdown")
+        require(length - 1 < waiting["seconds_left"] <= length, f"the restarted countdown: {waiting}")
+        fired = settle(1, "the countdown cue")
+        require(fired["outcome"] == "fired" and fired["by"] == "e2e", f"the countdown cue: {fired}")
+        switched = watch.of("scene_changed")[-1]
+        require(switched["scene"] == "live", f"the show isn't live: {switched}")
+        waited = switched["time_seconds"] - shown["time_seconds"]
+        # Never before 0:00 is on screen, and right after it.
+        slack = 0.25 if evidence["capabilities"].get("hosted") else 0.1
+        require(length - 1.5 / fps <= waited <= length + slack,
+                f"went live {waited:.3f} s after the {length} s countdown started")
+        evidence["went_live_after"] = waited
+        evidence["late_ms"] = fired["late_ms"]
+
+        # Going live by hand first: the cue changes nothing later.
+        e.rpc("cue_set", go_live())
+        air("starting")
+        time.sleep(1)
+        air("live")
+        time.sleep(0.2)
+        air("brb")
+        skipped = settle(2, "the cue someone overtook")
+        require(skipped["outcome"] == "skipped" and "moved on" in skipped["why"], f"overtaken: {skipped}")
+        require(e.rpc("status")["scene"] == "brb", "a cue undid a switch made by hand")
+
+        # Held over 0:00: skipped then, and releasing fires nothing.
+        e.rpc("cue_set", go_live())
+        e.rpc("cue_hold", {"on": True})
+        require(e.rpc("status")["cues"]["held"], "status doesn't say cues are held")
+        summary = e.rpc("overview")["cues"]
+        require(summary["held"] and summary["waiting"] == 1 and '"Live"' in summary["next"]["words"],
+                f"missing held plan in overview: {summary}")
+        air("starting")
+        held = settle(3, "the held cue")
+        require(held["outcome"] == "skipped" and "held" in held["why"], f"held: {held}")
+        e.rpc("cue_hold", {"on": False})
+        time.sleep(0.5)
+        require(e.rpc("status")["scene"] == "starting" and len(over()) == 3, "releasing fired a missed cue")
+        require("cues" not in e.rpc("status"), "status still lists cues")
+
+        # Live is deleted meanwhile: said now, checked again as it fires. (A
+        # switch back within a frame would leave the finished countdown on air.)
+        air("brb")
+        time.sleep(0.3)
+        e.rpc("cue_set", go_live())
+        remove_live = {"scenes": [{"id": "live", "remove": True}]}
+        check = e.rpc("apply_checked", {"patch": remove_live, "dry_run": True})
+        require(not e.rpc("cue_list")["cues"][0].get("problem"), "a dry run changed the waiting cue")
+        air("starting")
+        edit = e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": remove_live})
+        problem = e.rpc("cue_list")["cues"][0].get("problem", "")
+        for answer in (check, edit, e.rpc("overview")):
+            require(any(p["where"] == "cues.go-live" and '"Live"' in p["what"]
+                        and "skipped" in p["what"] for p in answer.get("problems", [])),
+                    f"no warning about go-live: {answer.get('problems')}")
+        require('"Live"' in problem and "scenes:" not in problem,
+                f"the missing scene isn't reported by name: {problem!r}")
+        gone = settle(4, "the cue without its scene")
+        require(gone["outcome"] == "skipped" and gone["why"] == problem and '"Live"' in gone["words"],
+                f"without its scene: {gone}")
+        require(any("go-live" in w["message"] for w in watch.of("warning")), "no warning about the lost cue")
+
+        # Only Cover shows the countdown. The hidden return scene cannot
+        # authorize a stop, but the countdown can choose that scene's successor.
+        air("brb")
+        e.rpc("preview", {"scene": "brb"})
+        time.sleep(0.3)
+        e.rpc("cue_set", {"cues": [
+            {"id": "hidden-stop", "when": {"after_seconds": 1}, "only_if_scene": "brb",
+             "do": {"action": "recording.stop"}},
+            {"id": "return", "when": {"countdown_ends": "countdown"}, "only_if_scene": "starting",
+             "do": {"action": "scene.switch", "args": {"scene": "starting"}}},
+        ]})
+        e.rpc("cover", {"on": True})
+        skipped = settle(5, "the stop guarded by the hidden scene")
+        require(skipped["id"] == "hidden-stop" and skipped["outcome"] == "skipped"
+                and "Starting soon" in skipped["why"], f"hidden guard: {skipped}")
+        chosen = settle(6, "the countdown shown only on Cover")
+        status = e.rpc("status")
+        require(chosen["id"] == "return" and chosen["outcome"] == "fired" and status["cover"]["on"]
+                and status["scene"] == "starting" and status["preview"] == "brb", f"return cue: {chosen}")
+        e.rpc("cover", {"on": False})
+
+        # Another action, by the clock.
+        e.rpc("cue_set", {"cues": [{"id": "end", "when": {"after_seconds": 1}, "do": {"action": "recording.stop"}}]})
+        manifest = until(lambda: finished(started["manifest"]), 40, "a recording ended by its cue")
+        settle(7, "the cue that stops the recording")
+    finally:
+        watch.close()
+    evidence["cues"] = over()
+    require([c["id"] for c in watch.of("cue_fired")] == ["go-live", "return", "end"], f"fired: {watch.of('cue_fired')}")
+    path = Path(started["manifest"])
+    evidence["files"] = check_take(path, manifest, evidence=evidence)
+    # The picture itself: black under the countdown, then white.
+    values = video_samples(path.parent / manifest["files"][0]["path"], "null")
+    edge = next((t for t, v in values if v > 200 and t > shown["time_seconds"]), None)
+    require(edge is not None and abs(edge - switched["time_seconds"]) <= 2 / fps + slack - 0.1,
+            f"Live is on screen at {edge}, the switch was at {switched['time_seconds']}")
+
+    # A kill just after the reply must leave a record, never a live plan.
+    wrap = {"id": "wrap", "when": {"after_seconds": 120}, "do": {"action": "streaming.stop"}}
+    ending = {"id": "credits", "when": {"after_seconds": 90},
+              "do": {"action": "scene.switch", "args": {"scene": "brb"}}}
+    e.rpc("cue_set", {"cues": [ending, wrap], "by": "desk"})
+    e.process.kill()
+    e.process.wait(timeout=10)
+    e.start()
+    recovered = e.rpc("cue_list")
+    lost = recovered.get("recent", [])
+    require(not recovered["cues"] and [c["id"] for c in lost] == ["credits", "wrap"]
+            and all(c["outcome"] == "skipped" and "restarted" in c["why"] and c["by"] == "desk"
+                    for c in lost), f"cues after a crash: {recovered}")
+    warnings = [p for p in e.rpc("overview")["problems"] if p["where"] == "cues"]
+    require(len(warnings) == 1 and all(c["id"] in warnings[0]["what"] for c in lost),
+            f"no single warning for the lost cues: {warnings}")
+    evidence["lost"] = lost
+    e.rpc("cue_set", {"cues": [wrap]})
+    e.stop()
+    e.start()
+    require(not e.rpc("cue_list").get("recent") and
+            not any(p["where"] == "cues" for p in e.rpc("overview")["problems"]),
+            "a clean shutdown reported a crash")
+
+    # Suspend snapshot input after admission. All four workers stay busy;
+    # later screenshots must stay cancellable, and Cover must get through.
+    if not WINDOWS:
+        overlay = e.root / "overlay.svg"
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>'
+        overlay.write_text(svg)
+        cfg["sources"].append({"id": "overlay", "kind": "image", "path": str(overlay)})
+        cfg["scenes"][0]["items"].append({"source": "overlay", "rect": full})
+        e.apply(cfg)
+        air("brb")
+        overlay.unlink()
+        os.mkfifo(overlay)
+        fd = os.open(overlay, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            shots = [{"id": f"shot-{i}", "when": {"after_seconds": 1},
+                      "do": {"action": "program.screenshot", "args": {"path": str(e.root / f"shot-{i}.png")}}}
+                     for i in range(6)]
+            e.rpc("cue_set", {"cues": shots})
+            until(lambda: any("busy" in n for n in e.rpc("cue_list").get("notes", [])),
+                  5, "overloaded screenshot workers")
+            until(lambda: len(e.rpc("cue_list")["cues"]) == 2, 3, "four claimed screenshots")
+            plan = e.rpc("cue_list")
+            require([c["id"] for c in plan["cues"]] == ["shot-4", "shot-5"], f"overload: {plan}")
+            e.rpc("cue_cancel", {"id": "shot-4"})
+            e.rpc("cue_set", {"cues": [{"id": "privacy", "when": {"after_seconds": 1},
+                                        "do": {"action": "cover.on"}}]})
+            until(lambda: e.rpc("status")["cover"]["on"], 4, "emergency Cover")
+            until(lambda: not e.rpc("cue_list")["cues"], 7, "overloaded cue expired")
+        finally:
+            overlay.unlink()
+            overlay.write_text(svg)
+            os.close(fd)
+        until(lambda: len(e.rpc("cue_list").get("recent", [])) == 7, 20, "snapshot completion")
+        outcomes = {c["id"]: c for c in e.rpc("cue_list")["recent"]}
+        require(outcomes["privacy"]["outcome"] == "fired" and outcomes["shot-4"]["outcome"] == "cancelled"
+                and outcomes["shot-5"]["outcome"] == "skipped" and "busy" in outcomes["shot-5"]["why"],
+                f"outcomes under load: {outcomes}")
+        require(len(list(e.root.glob("shot-*.png"))) == 4, "wrong number of screenshots under load")
+        e.rpc("cover", {"on": False})
+        evidence["overload"] = outcomes
 
 
 def scenario_shutdown(e, cfg, evidence):
@@ -3056,6 +4292,10 @@ def scenario_pause(e, cfg, evidence):
     path = Path(start["manifest"])
     m = read_json(path)
     require(bool(m.get("pauses")), "pause missing from manifest")
+    cut, = m["pauses"]
+    clock, = e.rpc("show_get")["clocks"]
+    require(abs(clock["paused_seconds"] - (cut["end_seconds"] - cut["start_seconds"])) <= 0.001,
+            f"show pause disagrees with manifest: {clock} vs {cut}")
     evidence["files"] = check_take(path, m, evidence=evidence)
     require(2.8 < evidence["files"][0]["video_seconds"] < 3.8, "pause was not removed from file duration")
     evidence.update(paused=paused, resumed=resumed)
@@ -7307,6 +8547,15 @@ def scenario_linux_shared_frames(e, cfg, evidence):
                 release(f)
             if paused:  # Software GPU protecting the take, as in hosted CI.
                 require(not select.select([sock], [], [], .5)[0], "shared frames continued at 0 fps")
+                # The last program picture would otherwise stay exposed
+                # until Stop. Cover owes exactly one replacement at 0 fps.
+                on = e.rpc("cover", {"on": True})
+                require("shown_after_ms" in on and not on.get("warnings"), on)
+                replacement = frame()
+                ticks.append(replacement["time"])
+                release(replacement)
+                require(not select.select([sock], [], [], .5)[0], "Cover resumed suspended previews")
+                e.rpc("cover", {"on": False})
         finally:
             e.rpc("stop")
         for _ in range(8):

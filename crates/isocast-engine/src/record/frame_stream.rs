@@ -25,7 +25,7 @@ use isocast_protocol::api::{H264Profile, frames};
 
 use crate::gpu::Gpu;
 use crate::source::FrameSlot;
-use crate::stream::flv::avc_decoder_configuration;
+use crate::stream::flv::{avc_decoder_configuration, closed_idr};
 use crate::{EncodedVideo, EncoderFrameFormat, LiveVideoSpec, Platform, Time, VideoEncoder};
 
 use super::iso_frames::IsoFrames;
@@ -123,6 +123,7 @@ pub(crate) fn stamp_at(drawn: &Drawn, tick: Time) -> Option<Stamp> {
 }
 
 pub(crate) struct Shared {
+    cover: Option<Arc<crate::cover::Cover>>,
     viewers: Mutex<Vec<Viewer>>,
     want_keyframe: AtomicBool,
     feedback_at: Mutex<Option<std::time::Instant>>,
@@ -131,7 +132,7 @@ pub(crate) struct Shared {
 
 struct Viewer {
     id: u64,
-    tx: SyncSender<Record>,
+    tx: SyncSender<(u64, Record)>,
     /// The most frames a second it wants.
     fps: Arc<AtomicU32>,
     /// Has the current config and a keyframe, so frames decode.
@@ -145,15 +146,20 @@ struct Viewer {
 /// dropped. The channel closes when the stream ends (after an end record
 /// saying why, when there is room for it).
 pub struct FrameFeed {
-    pub records: Receiver<Record>,
+    /// Cover generation and bytes. The generation is local, never on the wire.
+    pub records: Receiver<(u64, Record)>,
     fps: Arc<AtomicU32>,
     shared: Arc<Shared>,
     id: u64,
 }
 
 impl FrameFeed {
-    /// The viewer connected after its handshake and needs a fresh IDR.
-    /// Unlike RTCP feedback, this happens only once per admitted viewer.
+    pub fn is_program(&self) -> bool {
+        self.shared.cover.is_some()
+    }
+
+    /// A new connection or a Cover cut needs a fresh IDR immediately,
+    /// independent of the rate limit on viewer feedback.
     pub fn connected(&self) {
         self.shared.want_keyframe.store(true, Ordering::SeqCst);
     }
@@ -219,6 +225,7 @@ pub(crate) fn watch<P: Platform>(
     platform: &P,
     key: Key,
     fps: u32,
+    cover: Option<Arc<crate::cover::Cover>>,
     source: impl Fn(u32) -> Result<Source<P::Frame>, String> + Send + 'static,
 ) -> Result<FrameFeed, String> {
     let mut workers = streams.workers.lock();
@@ -236,6 +243,7 @@ pub(crate) fn watch<P: Platform>(
         Some(shared) => shared.clone(),
         None => {
             let shared = Arc::new(Shared {
+                cover,
                 viewers: Mutex::new(Vec::new()),
                 want_keyframe: AtomicBool::new(true),
                 feedback_at: Mutex::new(None),
@@ -307,7 +315,8 @@ struct Encoding<E> {
     last_pts: Option<Time>,
     /// The setup revision of frames given to the encoder and not out yet,
     /// by time.
-    revisions: VecDeque<(Time, Option<Stamp>)>,
+    revisions: VecDeque<(Time, Option<Stamp>, u64)>,
+    cover: u64,
 }
 
 /// Encode the target's frames, at most as many a second as any viewer
@@ -363,15 +372,31 @@ fn run<P: Platform>(
             thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let fps = crate::governor::monitor_fps(fps);
-        if fps == 0 {
-            thread::sleep(Duration::from_millis(50));
+        // A suspended feed still owes its viewers one safe keyframe.
+        // Start on the next tick even at very low requested rates.
+        let cover = shared.cover.as_ref().map_or(0, |gate| gate.times());
+        let cut = cover != 0 && encoding.as_ref().is_none_or(|e| e.cover != cover);
+        let allowed = crate::governor::monitor_fps(fps);
+        let refresh = (cut || shared.want_keyframe.load(Ordering::SeqCst))
+            && shared.cover.as_ref().is_some_and(|gate| gate.is_on());
+        if allowed == 0 && !refresh {
+            thread::sleep(WAIT);
             continue;
         }
-        let Source { slot, grid, drawn } = match source(fps) {
+        let fps = if allowed == 0 { fps } else { allowed };
+        let Source {
+            slot,
+            mut grid,
+            drawn,
+        } = match source(fps) {
             Ok(source) => source,
             Err(why) => return end(streams, key, shared, &why),
         };
+        if cut {
+            pace = Pace::default();
+            grid = None;
+            shared.want_keyframe.store(true, Ordering::SeqCst);
+        }
         // Someone who just joined gets the newest frame again.
         let again = || shared.want_keyframe.load(Ordering::SeqCst);
         let Some((frame, at)) = pace.next(platform, &slot, grid, fps, again) else {
@@ -543,7 +568,7 @@ fn run<P: Platform>(
                 if encoding.revisions.len() == DRAWN_KEPT {
                     encoding.revisions.pop_front();
                 }
-                encoding.revisions.push_back((pts, revision));
+                encoding.revisions.push_back((pts, revision, cover));
                 let mut out = encoding.encoder.receive_timeout(ENCODE_TIMEOUT)?;
                 while let Some(encoded) = out {
                     deliver(shared, encoding, encoded);
@@ -668,7 +693,8 @@ fn start_encoder<P: Platform>(
         notice: crate::governor::PreviewRate::new(),
         config: None,
         last_pts: None,
-        revisions: VecDeque::new(),
+        revisions: VecDeque::with_capacity(DRAWN_KEPT),
+        cover: 0,
     })
 }
 
@@ -706,18 +732,31 @@ fn scaled((width, height): (u32, u32), max_width: Option<u32>) -> (u32, u32) {
 /// one that doesn't know the setup revision the frame shows is told first.
 fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo) {
     let (width, height) = encoding.output;
-    let revision = match encoding
+    let (revision, cover) = match encoding
         .revisions
         .iter()
-        .position(|(pts, _)| *pts == encoded.pts)
+        .position(|(pts, ..)| *pts == encoded.pts)
     {
         Some(index) => {
-            let revision = encoding.revisions[index].1;
+            let (_, revision, cover) = encoding.revisions[index];
             encoding.revisions.drain(..=index);
-            revision
+            (revision, cover)
         }
-        None => None,
+        None => (None, 0),
     };
+    if shared
+        .cover
+        .as_ref()
+        .is_some_and(|gate| gate.times() != cover)
+    {
+        return; // A late completion, including a pending resize.
+    }
+    let cut = encoding.cover != cover;
+    if cut && (!encoded.keyframe || !closed_idr(&encoded.data)) {
+        shared.want_keyframe.store(true, Ordering::SeqCst);
+        return;
+    }
+    encoding.cover = cover;
     let mut config_changed = false;
     if let Some(record) = encoded
         .parameter_sets
@@ -746,10 +785,14 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
     });
     let mut behind = false;
     shared.viewers.lock().retain_mut(|viewer| {
+        if cut {
+            viewer.synced = false;
+            viewer.revision = None;
+        }
         if encoded.keyframe && (!viewer.synced || config_changed) {
             viewer.synced = false;
             if let Some(config) = &encoding.config {
-                match viewer.tx.try_send(config.clone()) {
+                match viewer.tx.try_send((cover, config.clone())) {
                     Ok(()) => viewer.synced = true,
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => return false,
@@ -760,14 +803,14 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
             && let Some(update) = &revision_record
             && viewer.revision != revision
         {
-            match viewer.tx.try_send(update.clone()) {
+            match viewer.tx.try_send((cover, update.clone())) {
                 Ok(()) => viewer.revision = revision,
                 Err(TrySendError::Full(_)) => viewer.synced = false,
                 Err(TrySendError::Disconnected(_)) => return false,
             }
         }
         if viewer.synced {
-            match viewer.tx.try_send(record.clone()) {
+            match viewer.tx.try_send((cover, record.clone())) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => viewer.synced = false,
                 Err(TrySendError::Disconnected(_)) => return false,
@@ -789,8 +832,9 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
 fn end(streams: &Streams, key: &Key, shared: &Arc<Shared>, why: &str) {
     remove(&mut streams.running.lock(), key, shared);
     let record: Record = frames::encode(frames::END, 0, 0, 0, why.as_bytes()).into();
+    let cover = shared.cover.as_ref().map_or(0, |gate| gate.times());
     for viewer in shared.viewers.lock().drain(..) {
-        let _ = viewer.tx.try_send(record.clone());
+        let _ = viewer.tx.try_send((cover, record.clone()));
     }
 }
 
@@ -853,9 +897,68 @@ mod tests {
     }
 
     #[test]
+    fn cover_discards_late_monitor_completions_until_a_fresh_keyframe() {
+        use super::*;
+        let cover = Arc::new(crate::cover::Cover::default());
+        let (tx, records) = sync_channel(VIEWER_QUEUE);
+        let shared = Shared {
+            cover: Some(cover.clone()),
+            viewers: Mutex::new(vec![Viewer {
+                id: 0,
+                tx,
+                fps: Arc::new(AtomicU32::new(30)),
+                synced: true,
+                revision: None,
+            }]),
+            want_keyframe: AtomicBool::new(false),
+            feedback_at: Mutex::default(),
+            next_viewer: AtomicU64::new(1),
+        };
+        let mut encoder = Encoding {
+            encoder: (),
+            input: (32, 32),
+            output: (32, 32),
+            fps: 30,
+            refused: None,
+            notice: crate::governor::PreviewRate::new(),
+            config: Some(frames::encode(frames::CONFIG, 0, 32, 32, &[1]).into()),
+            last_pts: None,
+            revisions: VecDeque::new(),
+            cover: 0,
+        };
+        let frame = |n, keyframe| EncodedVideo {
+            data: vec![0, 0, 0, 1, if n == 3 { 0x65 } else { 0x41 }],
+            keyframe,
+            pts: Time::from_nanos(n),
+            dts: Time::from_nanos(n),
+            parameter_sets: None,
+        };
+        for (n, generation) in [(1, 0), (2, 1), (3, 1)] {
+            encoder
+                .revisions
+                .push_back((Time::from_nanos(n), None, generation));
+        }
+        cover.on(Time::from_nanos(2), true);
+        deliver(&shared, &mut encoder, frame(1, true));
+        // The encoder falsely marked a non-IDR slice as a keyframe.
+        deliver(&shared, &mut encoder, frame(2, true));
+        assert!(records.try_recv().is_err());
+        assert!(shared.want_keyframe.load(Ordering::SeqCst));
+        deliver(&shared, &mut encoder, frame(3, true));
+        let seen: Vec<_> = records
+            .try_iter()
+            .map(|(generation, bytes)| {
+                let record = frames::Record::read(&mut &bytes[..]).unwrap().unwrap();
+                (generation, record.kind, record.seq)
+            })
+            .collect();
+        assert_eq!(seen, [(1, frames::CONFIG, 0), (1, frames::KEY_FRAME, 3)]);
+    }
+    #[test]
     fn connection_keyframe_is_not_lost_to_feedback_rate_limit() {
         use super::*;
         let shared = Arc::new(Shared {
+            cover: None,
             viewers: Mutex::new(Vec::new()),
             want_keyframe: AtomicBool::new(false),
             feedback_at: Mutex::new(Some(std::time::Instant::now())),

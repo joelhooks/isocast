@@ -266,7 +266,14 @@ arguments!(ItemArgs {
     scene: String,
     item: String
 });
-arguments!(MarkerArgs { label: String });
+/// `recording.marker`: a marker label, optionally shifted `back_seconds` earlier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkerArgs {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_seconds: Option<f64>,
+}
 arguments!(TransitionArgs {
     transition: Transition
 });
@@ -340,7 +347,10 @@ impl Binding {
             | "recording.resume"
             | "recording.pause_toggle"
             | "recording.split"
-            | "studio.toggle" => parse::<Empty>(&self.args).map(|_| Arguments::Empty),
+            | "studio.toggle"
+            | "cover.on"
+            | "cover.off"
+            | "cover.toggle" => parse::<Empty>(&self.args).map(|_| Arguments::Empty),
             "streaming.start" | "streaming.stop" | "streaming.toggle" => {
                 parse(&self.args).map(Arguments::Stream)
             }
@@ -350,7 +360,17 @@ impl Binding {
                 parse(&self.args).map(Arguments::Replay)
             }
             "transition.take" => parse(&self.args).map(Arguments::Take),
-            "recording.marker" => parse(&self.args).map(Arguments::Marker),
+            "recording.marker" => {
+                let args: MarkerArgs = parse(&self.args)?;
+                if let Some(back) = args.back_seconds
+                    && (!back.is_finite() || back < 0.0)
+                {
+                    return Err(
+                        "args.back_seconds: must be a non-negative finite number of seconds".into(),
+                    );
+                }
+                Ok(Arguments::Marker(args))
+            }
             "scene.switch" | "scene.preview" => parse(&self.args).map(Arguments::Scene),
             "scene.switch_index" | "scene.preview_index" => {
                 let args: IndexArgs = parse(&self.args)?;
@@ -475,6 +495,13 @@ pub fn catalogue() -> Catalogue {
         ("toggle", "Toggle item visibility"),
     ] {
         actions.push(action::<ItemArgs>(&format!("item.{id}"), label, "Sources"));
+    }
+    for (id, label) in [
+        ("on", "Cover: hide everything and mute mics"),
+        ("off", "Uncover: put everything back"),
+        ("toggle", "Toggle cover"),
+    ] {
+        actions.push(action::<Empty>(&format!("cover.{id}"), label, "Cover"));
     }
     for (id, label) in [
         ("mute", "Mute source"),

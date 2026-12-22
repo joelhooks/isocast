@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use rune::{Tx, Waker};
 
 use crate::{
-    canvas, client, controls, daemon::Link, desktop, diagnostics, engine, history, hotkeys,
-    library, mixer, preview, projectors, properties, remote, scenes, session::Session, settings,
-    sources, wizard,
+    alerts, canvas, client, controls, cover, cues, daemon::Link, desktop, diagnostics, engine,
+    history, hotkeys, library, mixer, preview, projectors, properties, remote, scenes,
+    session::Session, settings, shows, sources, wizard,
 };
 
 pub struct Confirmation {
@@ -71,12 +71,16 @@ pub struct App {
     pub sources: sources::State,
     pub canvas: canvas::State,
     pub controls: controls::State,
+    pub cover: cover::State,
+    pub alerts: alerts::State,
+    pub cues: cues::State,
     pub mixer: mixer::State,
     pub properties: properties::State,
     pub settings: settings::State,
     pub remote: remote::State,
     pub library: library::State,
     pub history: history::State,
+    pub shows: shows::State,
     pub hotkeys: hotkeys::State,
     pub projectors: projectors::State,
     pub diagnostics: diagnostics::State,
@@ -230,7 +234,10 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed |= crate::update_host::poll(s, tx);
     }
     mixer::poll(s, tx);
+    cover::poll(s);
+    changed |= cues::poll(s, now, tx);
     changed |= history::poll(s, now, tx);
+    shows::poll(s, now, tx);
     changed |= remote::poll(s, now, tx);
     changed |= hotkeys::poll(s, now, tx);
     changed |= wizard::poll(s, now, tx);

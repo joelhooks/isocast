@@ -171,6 +171,18 @@ impl AudioChain {
         }
     }
 
+    /// A microphone privacy cut also discards built-in filters' delayed
+    /// samples. Plugins reset on the next prime, as after an ordinary gap.
+    pub(crate) fn clear_history(&mut self) {
+        for link in &mut self.links {
+            match &mut link.processor {
+                Processor::Suppressor(s) => *s = Suppressor::new(self.channels),
+                Processor::Equalizer(eq) => eq.channels.fill_with(Bands::new),
+                _ => {}
+            }
+        }
+    }
+
     /// No filter is on.
     pub(crate) fn is_empty(&self) -> bool {
         !self.links.iter().any(|link| link.enabled)

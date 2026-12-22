@@ -328,6 +328,7 @@ pub(super) fn run<P: Platform>(
     feeds: &Arc<SceneFeeds<P::Frame>>,
     scenes: impl Fn() -> Option<Arc<ProgramScenes<P::Frame>>>,
     epoch: Time,
+    cover: &crate::cover::Cover,
     stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
     let _clear_active = ClearSceneFeedsActive(feeds.clone());
@@ -430,6 +431,8 @@ pub(super) fn run<P: Platform>(
                 *version = latest.version;
                 compositor.adopt(latest.clone(), tick);
             }
+            // A named scene can also be a virtual camera's input.
+            compositor.follow_cover(cover, tick);
             let scene = OnAir {
                 scene: id.clone(),
                 from: None,

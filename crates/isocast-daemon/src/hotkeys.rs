@@ -21,6 +21,7 @@ use isocast_protocol::api::{
 };
 use isocast_protocol::caller::Caller;
 use isocast_protocol::change::Change;
+use isocast_protocol::cover::CoverParams;
 use isocast_protocol::hotkeys::{
     self, Arguments, Binding, Bindings, Chord, Hotkeys, InputParams, InputSource, Phase,
     Registration, SetParams,
@@ -46,7 +47,12 @@ pub(crate) struct HotkeyRuntime {
     refresh: Mutex<()>,
     registered: Mutex<Registered>,
     sender: OnceLock<mpsc::SyncSender<Input>>,
+    /// The cover's keys have a queue and worker of their own: hiding what
+    /// viewers see can't wait for a stream to start or a library to switch.
+    urgent: OnceLock<mpsc::SyncSender<Input>>,
+    // A lost edge invalidates only the queue it was destined for.
     overflow: Arc<AtomicBool>,
+    urgent_overflow: Arc<AtomicBool>,
     #[cfg(windows)]
     native: isocast_platform_windows::hotkeys::WindowsHotkeys,
     #[cfg(target_os = "linux")]
@@ -65,7 +71,7 @@ enum Input {
         InputSource,
         u64,
         Instant,
-        Option<String>,
+        Option<Arc<crate::plugins::Scope>>,
         Caller,
         Option<String>,
     ),
@@ -227,23 +233,40 @@ impl Daemon {
     }
 
     pub(crate) fn start_hotkeys(self: &Arc<Self>) {
-        let (tx, rx) = mpsc::sync_channel(256);
-        let weak = Arc::downgrade(self);
         // Before `sender`: refresh_hotkeys starts once `sender` is set.
         #[cfg(target_os = "linux")]
-        let _ = self.hotkeys.daemon.set(weak.clone());
-        let _ = self.hotkeys.sender.set(tx);
+        let _ = self.hotkeys.daemon.set(Arc::downgrade(self));
+        let _ = self.hotkeys.urgent.set(self.hotkey_worker(true));
+        let _ = self.hotkeys.sender.set(self.hotkey_worker(false));
+    }
+
+    /// A thread firing the bindings whose edges it is sent, in order.
+    fn hotkey_worker(self: &Arc<Self>, urgent: bool) -> mpsc::SyncSender<Input> {
+        let overflow = if urgent {
+            self.hotkeys.urgent_overflow.clone()
+        } else {
+            self.hotkeys.overflow.clone()
+        };
+        let (tx, rx) = mpsc::sync_channel(256);
+        let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
             let mut pressed = Presses::default();
             while let Ok(input) = rx.recv() {
                 let Some(daemon) = weak.upgrade() else {
                     break;
                 };
-                if daemon.hotkeys.overflow.swap(false, Ordering::AcqRel) {
+                if overflow.swap(false, Ordering::AcqRel) {
                     for _ in rx.try_iter() {}
                     pressed = Presses::default();
-                    daemon.clear_hotkey_holds();
-                    daemon.publish(Event::Warning { message: "hotkey input queue overflowed; pending actions cancelled and push keys released".into() });
+                    let message = if urgent {
+                        "cover hotkey input queue overflowed; pending cover actions cancelled"
+                    } else {
+                        daemon.clear_hotkey_holds();
+                        "hotkey input queue overflowed; pending actions cancelled and push keys released"
+                    };
+                    daemon.publish(Event::Warning {
+                        message: message.into(),
+                    });
                     continue;
                 }
                 let (edge, source, owner, at, plugin, caller, request_by) = match input {
@@ -257,12 +280,17 @@ impl Daemon {
                         for id in released {
                             state.hotkey_holds.remove(&format!("press:{id}"));
                         }
-                        if count != state.hotkey_holds.len()
+                        let changed = count != state.hotkey_holds.len();
+                        if changed
                             && let (Some(engine), Some(setup)) = (&state.engine, &state.setup)
                             && let Err(message) =
                                 engine.update(&state.with_hotkey_holds(setup), state.revision)
                         {
                             eprintln!("isocastd: releasing disconnected push keys: {message}");
+                        }
+                        drop(state);
+                        if changed {
+                            daemon.mic_watch_sync();
                         }
                         continue;
                     }
@@ -287,12 +315,12 @@ impl Daemon {
                 };
                 let hold_id = format!("press:{stroke}");
                 let result = {
-                    let _caller = plugin.as_deref().map(crate::PluginCaller::set);
+                    let _caller = plugin.as_ref().map(crate::PluginCaller::set);
                     // Every path an action takes (methods, setup patches,
                     // library switches) sees who pressed it.
                     let _entered = crate::callers::enter(caller.clone());
                     let _request_by = crate::callers::enter_request_by(request_by);
-                    daemon.fire_hotkey(&hold_id, &binding, edge.phase)
+                    daemon.fire_hotkey(&hold_id, &binding, edge.phase, None)
                 };
                 if let Err(error) = &result {
                     daemon.note_refusal(&caller, &format!("hotkey {}", binding.action), error);
@@ -326,6 +354,7 @@ impl Daemon {
                 });
             }
         });
+        tx
     }
 
     pub(crate) fn refresh_hotkeys(&self) {
@@ -381,10 +410,22 @@ impl Daemon {
             })
             .collect();
         let sender = self.hotkeys.sender.get().unwrap().clone();
+        let urgent = self.hotkeys.urgent.get().unwrap().clone();
+        let covers: HashSet<String> = bindings
+            .iter()
+            .filter(|(_, binding)| is_cover(binding))
+            .map(|(id, _)| id.clone())
+            .collect();
         let overflow = self.hotkeys.overflow.clone();
+        let urgent_overflow = self.hotkeys.urgent_overflow.clone();
         // Overflow is signalled by a separate flag; callbacks never block the
         // main thread, including while an output start/stop takes a long time.
-        let on_key = Arc::new(move |edge| {
+        let on_key = Arc::new(move |edge: Edge| {
+            let (sender, overflow) = if covers.contains(&edge.binding) {
+                (&urgent, &urgent_overflow)
+            } else {
+                (&sender, &overflow)
+            };
             // The queue fits a whole profile's edges. A full queue is handled
             // below by the same enqueue path for focused input.
             if sender
@@ -613,12 +654,15 @@ impl Daemon {
             .bindings
             .iter()
             .find(|(_, b)| Chord::parse(&b.keys).ok().as_ref() == Some(&chord));
-        let Some((id, _)) = binding else {
+        let Some((id, binding)) = binding else {
             return Ok(json!({"queued":false}));
         };
-        let sender = self
-            .hotkeys
-            .sender
+        let queue = if is_cover(binding) {
+            &self.hotkeys.urgent
+        } else {
+            &self.hotkeys.sender
+        };
+        let sender = queue
             .get()
             .ok_or_else(|| invalid("hotkeys are not running"))?;
         if sender
@@ -631,12 +675,18 @@ impl Daemon {
                 InputSource::Focused,
                 owner,
                 Instant::now(),
-                crate::PluginCaller::current(),
+                crate::PluginCaller::scope(),
                 crate::callers::current(),
                 crate::callers::request_by(),
             ))
             .is_err()
         {
+            if is_cover(binding) {
+                self.hotkeys.urgent_overflow.store(true, Ordering::Release);
+                return Err(invalid(
+                    "cover hotkey input queue full; pending cover actions will be cancelled",
+                ));
+            }
             self.hotkeys.overflow.store(true, Ordering::Release);
             return Err(invalid(
                 "hotkeys input queue full; held keys will be released",
@@ -656,6 +706,8 @@ impl Daemon {
         {
             eprintln!("isocastd: releasing push keys: {message}");
         }
+        drop(state);
+        self.mic_watch_sync();
     }
 
     fn hotkey_hold(
@@ -695,10 +747,14 @@ impl Daemon {
         Ok(())
     }
 
-    fn hotkey_patch(&self, patch: Value) -> Result<(), RpcError> {
-        let revision = self.state.lock().revision;
+    fn hotkey_patch(
+        &self,
+        revision: u64,
+        patch: Value,
+        message: Option<String>,
+    ) -> Result<(), RpcError> {
         self.apply(ApplyParams {
-            message: None,
+            message,
             by: None,
             revision,
             change: Change::Patch(patch),
@@ -707,11 +763,14 @@ impl Daemon {
         .map(|_| ())
     }
 
-    fn fire_hotkey(
+    /// Run a binding's action. `message` says why in the setup's history,
+    /// for actions that edit it (a cue's name).
+    pub(crate) fn fire_hotkey(
         self: &Arc<Self>,
         id: &str,
         binding: &Binding,
         phase: Phase,
+        message: Option<String>,
     ) -> Result<(), RpcError> {
         let args = binding.arguments().map_err(invalid)?;
         let action = binding.action.as_str();
@@ -740,6 +799,16 @@ impl Daemon {
                     }
                 }
                 "recording.split" => Method::Split,
+                "cover.on" | "cover.off" => Method::Cover(CoverParams {
+                    on: action == "cover.on",
+                    reason: None,
+                }),
+                "cover.toggle" => {
+                    // Decided where changes to it are serialized, not here:
+                    // two presses must not both see it off.
+                    self.set_cover(crate::cover::Ask::Toggle, None);
+                    return Ok(());
+                }
                 "studio.toggle" => {
                     let mut state = self.state.lock();
                     if state.preview.is_some() {
@@ -803,7 +872,10 @@ impl Daemon {
                     _ => return Err(invalid(format!("action: {action} is not available"))),
                 }
             }
-            Arguments::Marker(args) => Method::Marker { label: args.label },
+            Arguments::Marker(args) => Method::Marker {
+                label: args.label,
+                back_seconds: args.back_seconds,
+            },
             Arguments::Scene(args) => self.hotkey_scene(action, args.scene, args.canvas),
             Arguments::Index(args) => {
                 let state = self.state.read();
@@ -843,9 +915,13 @@ impl Daemon {
                     "audio.unmute" => false,
                     _ => !source.audio.muted,
                 };
+                let revision = state.revision;
                 drop(state);
-                return self
-                    .hotkey_patch(json!({"sources":[{"id":args.source,"audio":{"muted":mute}}]}));
+                return self.hotkey_patch(
+                    revision,
+                    json!({"sources":[{"id":args.source,"audio":{"muted":mute}}]}),
+                    message,
+                );
             }
             Arguments::Item(args) => {
                 let state = self.state.read();
@@ -874,11 +950,19 @@ impl Daemon {
                         ids.join(", ")
                     )));
                 }
+                // Keep the revision that supplied these items. A concurrent
+                // edit must cause a retry, never be overwritten by this snapshot.
+                let revision = state.revision;
                 drop(state);
-                return self.hotkey_patch(json!({"scenes":[{"id":args.scene,"items":items}]}));
+                return self.hotkey_patch(
+                    revision,
+                    json!({"scenes":[{"id":args.scene,"items":items}]}),
+                    message,
+                );
             }
             Arguments::Transition(args) => {
-                return self.hotkey_patch(json!({"transition":args.transition}));
+                let revision = self.state.read().revision;
+                return self.hotkey_patch(revision, json!({"transition":args.transition}), message);
             }
             // A canvas's preview on air; the main one's unless args say
             // vertical (as before canvases, with no canvas).
@@ -976,7 +1060,12 @@ impl Daemon {
     }
 }
 
-fn check_audio(setup: &Setup, source: &str) -> Result<(), RpcError> {
+/// Whether `binding` is one of the cover's keys.
+fn is_cover(binding: &Binding) -> bool {
+    binding.action.starts_with("cover.")
+}
+
+pub(crate) fn check_audio(setup: &Setup, source: &str) -> Result<(), RpcError> {
     let valid: Vec<_> = setup
         .sources
         .iter()
@@ -1018,7 +1107,7 @@ fn set_visibility(items: &mut Value, id: &str, action: &str) -> bool {
     false
 }
 
-fn item_ids(items: &Value, ids: &mut Vec<String>) {
+pub(crate) fn item_ids(items: &Value, ids: &mut Vec<String>) {
     for item in items.as_array().into_iter().flatten() {
         if let Some(id) = item
             .get("id")
@@ -1126,6 +1215,39 @@ mod tests {
 
     fn token(source: InputSource, owner: u64) -> PressToken {
         (1, "marker".into(), source, owner)
+    }
+
+    #[test]
+    fn an_ordinary_overflow_cannot_discard_the_cover_key() {
+        let daemon = Arc::new(Daemon::default());
+        // No consumer: model an ordinary worker stuck starting an output.
+        let (sender, _blocked) = mpsc::sync_channel(0);
+        assert!(daemon.hotkeys.sender.set(sender).is_ok());
+        daemon.start_hotkeys();
+        daemon.hotkeys.registered.lock().bindings = serde_json::from_value(json!({
+            "slow": {"keys":"f13", "action":"recording.start"},
+            "hide": {"keys":"f14", "action":"cover.on"}
+        }))
+        .unwrap();
+        let (tx, changed) = mpsc::sync_channel(1);
+        daemon.watchers.lock().push(crate::Watcher {
+            key: 1,
+            wanted: crate::EventKinds::NONE.with(crate::EventKind::CoverChanged),
+            tx,
+        });
+        let press = |keys: &str| {
+            daemon.hotkeys_input(
+                InputParams {
+                    keys: keys.into(),
+                    phase: Phase::Press,
+                },
+                1,
+            )
+        };
+        assert!(press("f13").is_err());
+        assert_eq!(press("f14").unwrap()["queued"], true);
+        changed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(daemon.cover.on());
     }
 
     #[test]

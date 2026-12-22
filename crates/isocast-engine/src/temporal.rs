@@ -664,6 +664,13 @@ impl TemporalRings {
             .sum()
     }
 
+    /// Forget every source's frames, keeping the rings.
+    pub(crate) fn clear(&mut self) {
+        for ring in self.rings.values_mut() {
+            ring.clear();
+        }
+    }
+
     pub(crate) fn clear_source(&mut self, id: &Arc<str>) {
         if let Some(ring) = self.rings.get_mut(id) {
             ring.clear();

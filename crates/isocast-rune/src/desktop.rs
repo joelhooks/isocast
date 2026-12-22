@@ -3,6 +3,7 @@ mod layout;
 mod menus;
 mod quit;
 
+pub(crate) use layout::below_stage;
 pub use layout::{Layout, PreviewPrefs};
 pub(crate) use layout::{path as prefs_path, read_prefs, write_prefs};
 pub use menus::{key, menus};
@@ -11,8 +12,8 @@ pub use quit::Quit;
 use rune::{Color, Cx, El, col, row};
 
 use crate::{
-    App, canvas, controls, daemon::Link, diagnostics, history, hotkeys, kit, library, mixer,
-    projectors, properties, remote, scenes, settings, sources, wizard,
+    App, alerts, canvas, controls, cues, daemon::Link, diagnostics, history, hotkeys, kit, library,
+    mixer, projectors, properties, remote, scenes, settings, shows, sources, wizard,
 };
 
 pub fn open_panel(s: &mut App, panel: &str) {
@@ -23,6 +24,7 @@ pub fn open_panel(s: &mut App, panel: &str) {
         "hotkeys" => hotkeys::open(s),
         "library" => library::open(s),
         "history" => history::open(s),
+        "shows" => shows::open(s),
         "projectors" => projectors::open(s),
         "remote" => remote::open(s),
         "scenes" | "add-scene" => scenes::add(s),
@@ -73,6 +75,8 @@ fn dialog(s: &App) -> Option<El> {
         "projectors" => projectors::dialog(s),
         "library" => library::dialog(s),
         "history" => history::dialog(s),
+        "cues" => cues::dialog(s),
+        "shows" => shows::dialog(s),
         "hotkeys" => hotkeys::dialog(s),
         "diagnostics" => diagnostics::dialog(s),
         _ => None,
@@ -117,6 +121,7 @@ fn workspace(s: &App, cx: &mut Cx<App>) -> El {
                     .fill(kit::stage())
                     .child(canvas::view(s, cx)),
             );
+            body = body.children(alerts::strip(s)).children(cues::strip(s));
             if s.layout.transport {
                 body = body.child(controls::bar(s));
             }
@@ -157,7 +162,8 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         workspace(s, cx)
     };
-    if let Some(card) = dialog(s) {
+    let cover = s.cover.in_sheets().clone();
+    if let Some(card) = cx.provide(&cover, |_| dialog(s)) {
         let id = if s.quit != Quit::Idle {
             "quit"
         } else if s.confirmation.is_some() {
@@ -192,10 +198,20 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
             let run = offer.run.clone();
             kit::button("notice-offer", offer.label, move |s| run(s)).shrink_by(0.)
         });
+        // Above the docks, or, with a sheet up, in the corner away from its
+        // buttons.
+        let sheet = s.busy_with_dialog();
+        let above = if sheet || projectors::active(s) || !s.connected() {
+            34.
+        } else {
+            layout::below_stage(s) + 10.
+        };
+        let side = Some(16.);
+        let (left, right) = if sheet { (side, None) } else { (None, side) };
         let banner = row()
             .key("notice")
             .role("status")
-            .pin(None, None, Some(16.), Some(34.))
+            .pin(left, None, right, Some(above))
             .max_w(520.)
             .center_y()
             .justify_between()

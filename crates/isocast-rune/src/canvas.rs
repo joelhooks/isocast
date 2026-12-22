@@ -7,13 +7,13 @@ mod transforms;
 
 use std::cell::Cell;
 
-use crate::{App, kit, model};
+use crate::{App, cover, kit, model};
 use geometry::Point;
 use isocast_protocol::{
     CanvasId, Scene, Setup,
     stream::{StreamState, StreamStatus},
 };
-use rune::{ChromeInsets, Color, Cx, El, col, el};
+use rune::{ChromeInsets, Color, Cx, El, col, el, row};
 
 pub use editor::{key, nudge};
 pub use transforms::transform;
@@ -333,8 +333,12 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
     let [w, h] = slot.picture;
     let role = m.role;
     let editor = role == Role::Editor;
-    let on_air = (!editor || !s.session.studio) && live(s, m.canvas);
-    let (stroke, color) = if on_air {
+    let program = !editor || !s.session.studio;
+    let covered = program && cover::on(s).is_some();
+    let on_air = program && live(s, m.canvas);
+    let (stroke, color) = if covered {
+        (2., kit::solid_fill())
+    } else if on_air {
         (2., kit::danger_color())
     } else {
         (1., kit::line())
@@ -367,7 +371,7 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
         });
     let mut note = message(s, m);
     let blank = note.is_some();
-    let empty = editor && m.scene.is_some_and(|scene| scene.items.is_empty());
+    let empty = editor && !covered && m.scene.is_some_and(|scene| scene.items.is_empty());
     let mut picture = el().absolute(x, y).size(w, h).fill(Color::BLACK);
     if !blank && !empty {
         picture = picture.child(s.feeds.picture(&m.target));
@@ -394,7 +398,8 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
             .clip_soft(0.)
             .child(picture),
     );
-    if editor && !blank && !empty {
+    // Its handles would be over a picture they don't belong to.
+    if editor && !blank && !empty && !covered {
         viewport.push_child(editor::overlay(s, m));
     }
     if note.is_some() || empty {
@@ -429,6 +434,14 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
         }
         viewport.push_child(caption);
     }
+    if covered && role != Role::Extra {
+        viewport.push_child(
+            row()
+                .absolute(left, top)
+                .w(rw)
+                .children(cover::banner(s, m.name())),
+        );
+    }
     viewport
 }
 
@@ -437,6 +450,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.canvas.chrome.set(chrome);
     let mut viewport = s.canvas.viewport;
     viewport.scale = cx.env().scale;
+    // A row that appears under the stage takes its room at once; the
+    // measured height follows a frame later.
+    viewport.h = viewport
+        .h
+        .min((cx.window_size().1 - crate::desktop::below_stage(s)).max(0.));
     let mut stage = el()
         .key("canvas:stage")
         .w_full()

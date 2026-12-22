@@ -2192,6 +2192,7 @@ fn add_marker(app: &Rc<App>, label: &str) {
     app.call(
         Method::Marker {
             label: label.into(),
+            back_seconds: None,
         },
         |app, result| match result {
             Ok(marked) => {

@@ -188,7 +188,7 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn new(id: &str, granted: &Permissions) -> Self {
+    pub(super) fn new(id: &str, granted: &Permissions) -> Self {
         Self {
             id: id.to_string(),
             methods: RwLock::new(granted.methods.clone()),
@@ -274,18 +274,29 @@ impl Scope {
     /// the plugin was removed or turned off. Checked on the request as
     /// parsed, so the method checked is the one that runs.
     pub fn refusal(&self, method: &Method) -> Option<String> {
-        if self.revoked.load(Ordering::SeqCst) {
-            return Some(format!(
-                "the plugin {} was removed or turned off, so it can't call isocastd",
-                self.id
-            ));
-        }
         let value = serde_json::to_value(method).ok();
         let name = value
             .as_ref()
             .and_then(|value| value.get("method"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("?");
+        self.method_refusal(name)
+            .or_else(|| self.data_refusal(method))
+    }
+
+    pub(super) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+
+    /// A scheduled action still needs both grants on the original scope.
+    /// No lookup by plugin id: reinstalling creates a different grant.
+    pub(super) fn method_refusal(&self, name: &str) -> Option<String> {
+        if self.revoked() {
+            return Some(format!(
+                "the plugin {} was removed or turned off, so it can't call isocastd",
+                self.id
+            ));
+        }
         // Never, even if granted before it became ungrantable (an
         // install.toml from an earlier version).
         if let Some(reason) = isocast_protocol::plugin::ungrantable_reason(name) {
@@ -296,11 +307,10 @@ impl Scope {
         }
         let methods = self.methods.read();
         if methods.iter().any(|m| *m == name) {
-            return self.data_refusal(method);
+            return None;
         }
-        let method = name;
         Some(format!(
-            "methods.{method}: {} may call: {}",
+            "methods.{name}: {} may call: {}",
             self.id,
             if methods.is_empty() {
                 "nothing".to_string()
@@ -322,7 +332,7 @@ impl Scope {
         })
     }
 
-    fn revoke(&self) {
+    pub(super) fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
         for (_, stream) in self.connections.lock().drain() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1079,6 +1089,9 @@ impl Registry {
                     let mut entries = shared.entries.lock();
                     let entry = entries.get_mut(id).expect("checked");
                     entry.manifest = load_manifest(id, &entry.dir, &entry.record);
+                    // Even re-enabling a stopped process of an enabled
+                    // plugin must retire its outstanding requests.
+                    entry.scope.revoke();
                     entry.scope = Arc::new(Scope::new(id, &entry.record.granted));
                     let old = (entry.listener.take(), entry.process.take());
                     drop(entries);
@@ -2307,7 +2320,10 @@ mod tests {
             scope.refusal(&Method::Shutdown).as_deref(),
             Some("methods.shutdown: deck may call: get, watch")
         );
-        let marker = Method::Marker { label: "x".into() };
+        let marker = Method::Marker {
+            label: "x".into(),
+            back_seconds: None,
+        };
         assert_eq!(
             scope.refusal(&marker).as_deref(),
             Some("methods.marker: deck may call: get, watch")

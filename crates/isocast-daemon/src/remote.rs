@@ -182,6 +182,7 @@ impl Runtime {
                     settings.peers.push(client.clone());
                     store.save(&settings)?;
                     if let Some(daemon) = publish.upgrade() {
+                        daemon.cues.pairing_changed(&client.id, true);
                         daemon.publish(Event::RemotePaired { client });
                     }
                     Ok(())
@@ -328,6 +329,7 @@ impl Runtime {
                 ));
             }
             store.save(&settings)?;
+            daemon.cues.pairing_changed(id, false);
             Ok(settings.peers)
         };
         let peers = match &inner.server {
@@ -336,6 +338,7 @@ impl Runtime {
         }
         .map_err(failed)?;
         drop(inner);
+        daemon.drop_client_cues(id);
         daemon.publish(Event::RemoteRevoked {
             client_id: id.into(),
         });

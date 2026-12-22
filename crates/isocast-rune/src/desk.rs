@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::client::ClientState;
 use crate::daemon::{CallError, Link, Request, Update};
-use crate::{App, client, desktop, history};
+use crate::{App, client, cover, cues, desktop, history, shows};
 
 pub struct Desk {
     pub rt: Runtime<App>,
@@ -18,12 +18,20 @@ pub struct Desk {
     now: f64,
     pub setup: Value,
     pub revision: u64,
+    /// What the engine says when asked how it is.
+    pub status: Value,
+    /// The cues waiting in it.
+    pub cues: Value,
     /// Calls the test answers itself, oldest first.
     pub calls: Vec<(u64, String, Value)>,
 }
 
 impl Desk {
     pub fn new() -> Self {
+        Self::sized((1280., 800.))
+    }
+
+    pub fn sized(size: (f32, f32)) -> Self {
         let mut setup =
             Setup::from_toml(include_str!("../../../scripts/screenshots/offscreen.toml")).unwrap();
         setup.stream = serde_json::from_value(json!({"service": "twitch"})).unwrap();
@@ -31,12 +39,14 @@ impl Desk {
         let (client, asked, tell) = ClientState::stand_in();
         app.client = client;
         let mut desk = Self {
-            rt: Runtime::new(app, desktop::view, (1280., 800.), Env::new(true, 1.)),
+            rt: Runtime::new(app, desktop::view, size, Env::new(true, 1.)),
             asked,
             tell,
             now: 0.,
             setup: serde_json::to_value(setup).unwrap(),
             revision: 10,
+            status: json!({"state": "idle", "cover": {"on": false}}),
+            cues: json!({"text": "", "cues": [], "held": false}),
             calls: Vec::new(),
         };
         desk.send(Update::Link(Link::Connected, String::new()));
@@ -66,7 +76,10 @@ impl Desk {
             self.rt.update(|s, tx| {
                 s.now = now;
                 client::poll(s, now, tx);
+                cover::poll(s);
+                cues::poll(s, now, tx);
                 history::poll(s, now, tx);
+                shows::poll(s, now, tx);
             });
             self.rt.frame(1. / 60.);
             for request in self.asked.try_iter() {
@@ -74,7 +87,9 @@ impl Desk {
                 let name = call["method"].as_str().unwrap().to_owned();
                 let result = match name.as_str() {
                     "get" => self.live(),
-                    "status" => json!({"state": "idle"}),
+                    "status" => self.status.clone(),
+                    "hello" => Value::Null,
+                    "cue_list" => self.cues.clone(),
                     "library" => json!({
                         "collection": "show", "profile": "main", "profiles": [], "folder": "/tmp",
                         "collections": [
@@ -162,14 +177,18 @@ impl Desk {
         self.rt.accessibility_json().to_string()
     }
 
+    pub fn says(&self, text: &str) -> bool {
+        self.text().contains(text)
+    }
+
     #[track_caller]
     pub fn shows(&self, text: &str) {
-        assert!(self.text().contains(text), "not shown: {text}");
+        assert!(self.says(text), "not shown: {text}");
     }
 
     #[track_caller]
     pub fn hides(&self, text: &str) {
-        assert!(!self.text().contains(text), "shown: {text}");
+        assert!(!self.says(text), "shown: {text}");
     }
 
     pub fn enabled(&self, key: &str) -> bool {

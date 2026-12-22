@@ -15,7 +15,7 @@
       },
       "MethodNotFound": {
         "code": -32601,
-        "message": "No such method; the message lists the methods."
+        "message": "No such method; the message suggests similar names and explains how to list all methods."
       },
       "NotPermitted": {
         "code": -32002,
@@ -422,6 +422,13 @@
             },
             "type": "array"
           },
+          "problems": {
+            "description": "Non-blocking warnings about cues that would now be skipped.",
+            "items": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "type": "array"
+          },
           "revision": {
             "description": "The new live revision.",
             "format": "uint64",
@@ -471,7 +478,7 @@
           },
           "levels": {
             "default": [],
-            "description": "Audio levels after waiting for touched sources.",
+            "description": "Latest measured audio levels after waiting for touched sources.\nSources that have yet to deliver samples are omitted.",
             "items": {
               "$ref": "#/components/schemas/AudioLevel"
             },
@@ -690,6 +697,125 @@
         },
         "required": [
           "revision"
+        ],
+        "type": "object"
+      },
+      "AudioAlert": {
+        "description": "One currently active live audio alert, reported in `status.audio_alerts`.",
+        "properties": {
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AudioAlertKind"
+              }
+            ],
+            "description": "Which condition triggered the alert (`talking_while_muted`, `dead_mic`,\nor `silent_program`)."
+          },
+          "since": {
+            "description": "When the alert was raised (RFC 3339 UTC timestamp with milliseconds).",
+            "type": "string"
+          },
+          "source": {
+            "description": "The affected microphone source id, or `\"program\"` for `silent_program`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "source",
+          "since"
+        ],
+        "type": "object"
+      },
+      "AudioAlertKind": {
+        "description": "Which live audio alert condition fired or cleared.",
+        "oneOf": [
+          {
+            "const": "talking_while_muted",
+            "description": "Speech-like audio detected on a muted microphone.",
+            "type": "string"
+          },
+          {
+            "const": "dead_mic",
+            "description": "Continuous digital silence (`<= -119.5 dBFS` peak) from an active,\nunmuted microphone.",
+            "type": "string"
+          },
+          {
+            "const": "silent_program",
+            "description": "Continuous silence on the program audio mix while live or recording.",
+            "type": "string"
+          }
+        ]
+      },
+      "AudioAlertState": {
+        "description": "Whether an `audio_alert` event was raised or cleared.",
+        "oneOf": [
+          {
+            "const": "raised",
+            "description": "The condition started and the alert is now active.",
+            "type": "string"
+          },
+          {
+            "const": "cleared",
+            "description": "The condition ended (unmuted, audio returned, source failed/off-air,\nsetting disabled, or output stopped/paused).",
+            "type": "string"
+          }
+        ]
+      },
+      "AudioAlertsSettings": {
+        "additionalProperties": false,
+        "description": "Profile settings under `[audio.alerts]` controlling live audio alerts.\n\nAlerts run only while at least one stream is live or a recording is running\nand not paused, and never unmute a source automatically.",
+        "properties": {
+          "dead_mic_seconds": {
+            "default": 10,
+            "description": "Seconds of continuous digital silence (`<= -119.5 dBFS` peak) on an\nactive, unmuted microphone before raising a `dead_mic` alert. `0`\nturns this alert off. Default `10`; valid range `0` or `1` to `3600`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "silent_program_seconds": {
+            "default": 30,
+            "description": "Seconds of continuous silence on the program mix before raising a\n`silent_program` alert. `0` turns this alert off. Default `30`; valid\nrange `0` or `1` to `3600`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "talking_while_muted": {
+            "default": true,
+            "description": "Warn when speech-like audio is heard on a muted microphone (`true` by\ndefault). Skips microphones with a push-to-talk hotkey, `follow_scene`\nmicrophones that are off air, and microphones muted on a break/BRB\nscene; ignores steady noise (fans, hum) and brief clicks (keyboards).",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "AudioAlertsSettingsResult": {
+        "additionalProperties": false,
+        "description": "Profile settings under `[audio.alerts]` controlling live audio alerts.\n\nAlerts run only while at least one stream is live or a recording is running\nand not paused, and never unmute a source automatically.",
+        "properties": {
+          "dead_mic_seconds": {
+            "default": 10,
+            "description": "Seconds of continuous digital silence (`<= -119.5 dBFS` peak) on an\nactive, unmuted microphone before raising a `dead_mic` alert. `0`\nturns this alert off. Default `10`; valid range `0` or `1` to `3600`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "silent_program_seconds": {
+            "default": 30,
+            "description": "Seconds of continuous silence on the program mix before raising a\n`silent_program` alert. `0` turns this alert off. Default `30`; valid\nrange `0` or `1` to `3600`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "talking_while_muted": {
+            "default": true,
+            "description": "Warn when speech-like audio is heard on a muted microphone (`true` by\ndefault). Skips microphones with a push-to-talk hotkey, `follow_scene`\nmicrophones that are off air, and microphones muted on a break/BRB\nscene; ignores steady noise (fans, hum) and brief clicks (keyboards).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "talking_while_muted",
+          "dead_mic_seconds",
+          "silent_program_seconds"
         ],
         "type": "object"
       },
@@ -1273,6 +1399,14 @@
         "additionalProperties": false,
         "description": "Audio settings for the whole setup.",
         "properties": {
+          "alerts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AudioAlertsSettings"
+              }
+            ],
+            "description": "Live audio alerts (talking into a muted mic, dead mic, silent program)."
+          },
           "monitoring_device": {
             "default": "default",
             "description": "The output device monitored sources play through: \"default\" (the\nsystem output, following it when it changes), or an id, name or\npart of a name from `isocast devices`.",
@@ -1294,6 +1428,14 @@
         "additionalProperties": false,
         "description": "Audio settings for the whole setup.",
         "properties": {
+          "alerts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AudioAlertsSettingsResult"
+              }
+            ],
+            "description": "Live audio alerts (talking into a muted mic, dead mic, silent program)."
+          },
           "monitoring_device": {
             "default": "default",
             "description": "The output device monitored sources play through: \"default\" (the\nsystem output, following it when it changes), or an id, name or\npart of a name from `isocast devices`.",
@@ -2532,6 +2674,21 @@
         ],
         "type": "object"
       },
+      "ChapterSource": {
+        "description": "Which timeline events contribute to `show_chapters`.",
+        "oneOf": [
+          {
+            "const": "markers",
+            "description": "Explicit markers placed with `marker`.",
+            "type": "string"
+          },
+          {
+            "const": "scenes",
+            "description": "Main-canvas scene switches (labeled with scene display names, not ids).",
+            "type": "string"
+          }
+        ]
+      },
       "ChatService": {
         "description": "The service a chat is read from.",
         "oneOf": [
@@ -2998,6 +3155,14 @@
             },
             "type": "array"
           },
+          "cover": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CoverSettings"
+              }
+            ],
+            "description": "What viewers see and hear while the program is covered."
+          },
           "keyframes": {
             "description": "Keyframe sets the scenes' items play, by id.",
             "items": {
@@ -3234,6 +3399,14 @@
               "$ref": "#/components/schemas/CollectionVerticalResult"
             },
             "type": "array"
+          },
+          "cover": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CoverSettingsResult"
+              }
+            ],
+            "description": "What viewers see and hear while the program is covered."
           },
           "keyframes": {
             "description": "Keyframe sets the scenes' items play, by id.",
@@ -4144,6 +4317,190 @@
         ],
         "type": "object"
       },
+      "CoverParams": {
+        "additionalProperties": false,
+        "description": "`cover`'s params.",
+        "properties": {
+          "on": {
+            "description": "True hides every canvas and mutes the microphones now; false shows\nwhat each canvas has on air again and lifts the mute.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why, for the people and agents who see `status.cover` (like \".env\nopened\"). Never shown to viewers. Cut to 200 characters. Ignored\nwith `on: false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      },
+      "CoverSettings": {
+        "additionalProperties": false,
+        "description": "What viewers see and hear while the program is covered (`cover`).",
+        "properties": {
+          "mute": {
+            "default": true,
+            "description": "Mute every microphone in the program, the streams and the previews\nwhile covered. ISO files keep recording them.",
+            "type": "boolean"
+          },
+          "scene": {
+            "description": "The scene (an id) every canvas shows while covered, such as a \"Be\nright back\" scene. Absent: black. It can't show a screen, window or\napplication source, directly or through scenes, groups or masks,\nbecause those may show what is being hidden.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CoverSettingsResult": {
+        "additionalProperties": false,
+        "description": "What viewers see and hear while the program is covered (`cover`).",
+        "properties": {
+          "mute": {
+            "default": true,
+            "description": "Mute every microphone in the program, the streams and the previews\nwhile covered. ISO files keep recording them.",
+            "type": "boolean"
+          },
+          "scene": {
+            "description": "The scene (an id) every canvas shows while covered, such as a \"Be\nright back\" scene. Absent: black. It can't show a screen, window or\napplication source, directly or through scenes, groups or masks,\nbecause those may show what is being hidden.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mute"
+        ],
+        "type": "object"
+      },
+      "CoverSpan": {
+        "description": "When the program was covered, on the session timeline.",
+        "properties": {
+          "end_seconds": {
+            "description": "Null while it is still covered, or if it was to the take's end.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "start_seconds": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "start_seconds",
+          "end_seconds"
+        ],
+        "type": "object"
+      },
+      "CoverStatus": {
+        "description": "Whether the program is covered, since when and why.",
+        "properties": {
+          "by": {
+            "description": "Who covered it: the paired computer or the request's author label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "muted": {
+            "description": "The microphones (source ids) kept out of the program and the\nstreams now. Their own `audio.muted` setting doesn't change.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "note": {
+            "description": "Something to know, like why it is black though `cover.scene` names a\nscene, or that it was covered before the engine last restarted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "Every canvas is hidden from viewers. `status.scene`,\n`vertical_scene` and `canvases[].scene` then say which scene each\ncanvas shows once it is uncovered, not what viewers see.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why, if whoever covered it said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "default": 0,
+            "description": "Increases on every Cover change, including Off, for this daemon.\nOn separate connections, ignore a lower revision than one already seen.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scene": {
+            "description": "The scene viewers see while it is covered (or would, while it\nisn't); absent means black.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "When it was covered (local time, RFC 3339), while it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision",
+          "on"
+        ],
+        "type": "object"
+      },
+      "Covered": {
+        "description": "What `cover` did.",
+        "properties": {
+          "changed": {
+            "description": "True for On, Off or a repeated On that adds microphone muting.\nRepeating On keeps the first `since` and `reason`.",
+            "type": "boolean"
+          },
+          "cover": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CoverStatus"
+              }
+            ],
+            "description": "Latest state when replying. A newer change can supersede the request\nduring the output wait (see `warnings`)."
+          },
+          "shown_after_ms": {
+            "description": "With `on: true`, how long it took from the engine taking the call\nuntil the running outputs acknowledged Cover, in milliseconds.\nExcludes time waiting for the save. Absent if idle, superseded or\nstill waiting for an output after a second (see `warnings`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "warnings": {
+            "description": "A late output, unconfirmed restart protection, or a newer change\nthat superseded the request. Check `cover.on`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cover",
+          "changed"
+        ],
+        "type": "object"
+      },
       "Crop": {
         "additionalProperties": false,
         "description": "Pixels cut from the edges of a source.",
@@ -4372,6 +4729,347 @@
         },
         "required": [
           "cubic_bezier"
+        ],
+        "type": "object"
+      },
+      "Cue": {
+        "additionalProperties": false,
+        "description": "One action for the engine to run by itself, once.",
+        "properties": {
+          "do": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CueAction"
+              }
+            ],
+            "description": "What it does."
+          },
+          "id": {
+            "description": "A name of your choice to cancel or replace it by, like `go-live`:\nlowercase letters, digits and dashes, at most 64.",
+            "type": "string"
+          },
+          "label": {
+            "description": "What people see it called, at most 80 characters. Its id if absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "only_if_scene": {
+            "description": "Only if this scene (an id) is on air at that moment; the cue is\nskipped otherwise. On the canvas the action names, else the main one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "when": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CueWhen"
+              }
+            ],
+            "description": "When it fires. Give exactly one of the three."
+          }
+        },
+        "required": [
+          "id",
+          "when",
+          "do"
+        ],
+        "type": "object"
+      },
+      "CueAction": {
+        "additionalProperties": false,
+        "description": "What a cue does: an action from `hotkeys_actions`, with its arguments.",
+        "properties": {
+          "action": {
+            "description": "One of `scene.switch` (always puts the scene on air, in Studio Mode\ntoo), `scene.preview`, `transition.take`, `transition.take_with`,\n`transition.set`, `audio.mute`, `audio.unmute`, `item.show`,\n`item.hide`, `recording.start`, `recording.stop`, `recording.pause`,\n`recording.resume`, `recording.split`, `recording.marker`,\n`streaming.stop`, `replay.start`, `replay.stop`, `replay.save` and\n`program.screenshot`. A cue can't start a stream or toggle anything.",
+            "type": "string"
+          },
+          "args": {
+            "default": {},
+            "description": "The action's arguments as `hotkeys_actions` describes them, like\n`{\"scene\": \"live\"}`."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "CueActionResult": {
+        "additionalProperties": false,
+        "description": "What a cue does: an action from `hotkeys_actions`, with its arguments.",
+        "properties": {
+          "action": {
+            "description": "One of `scene.switch` (always puts the scene on air, in Studio Mode\ntoo), `scene.preview`, `transition.take`, `transition.take_with`,\n`transition.set`, `audio.mute`, `audio.unmute`, `item.show`,\n`item.hide`, `recording.start`, `recording.stop`, `recording.pause`,\n`recording.resume`, `recording.split`, `recording.marker`,\n`streaming.stop`, `replay.start`, `replay.stop`, `replay.save` and\n`program.screenshot`. A cue can't start a stream or toggle anything.",
+            "type": "string"
+          },
+          "args": {
+            "default": {},
+            "description": "The action's arguments as `hotkeys_actions` describes them, like\n`{\"scene\": \"live\"}`."
+          }
+        },
+        "required": [
+          "action",
+          "args"
+        ],
+        "type": "object"
+      },
+      "CueCancelParams": {
+        "additionalProperties": false,
+        "description": "`cue_cancel`'s params: exactly one of `id` and `all`.",
+        "properties": {
+          "all": {
+            "description": "Or `true` to cancel every waiting cue, whoever set it.",
+            "type": "boolean"
+          },
+          "by": {
+            "description": "Who cancels, for the record (at most 80 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The waiting cue to cancel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CueHoldParams": {
+        "additionalProperties": false,
+        "description": "`cue_hold`'s params.",
+        "properties": {
+          "by": {
+            "description": "Who holds or releases, for the record (at most 80 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "`true`: nothing fires until released. Times and countdowns keep\nrunning, and a cue whose moment comes meanwhile is skipped, never\nfired late. `false`: let the cues still waiting fire again.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      },
+      "CueListResult": {
+        "description": "The run of show: every waiting cue in the order they are expected to\nfire, and what became of the latest ones. What `cue_set`, `cue_list`,\n`cue_cancel` and `cue_hold` return.",
+        "properties": {
+          "cues": {
+            "description": "The waiting cues, in the same order.",
+            "items": {
+              "$ref": "#/components/schemas/WaitingCueResult"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "description": "Nothing was set: this is the plan as `dry_run` would make it.",
+            "type": "boolean"
+          },
+          "held": {
+            "description": "Whether cues are held (`cue_hold`): nothing fires, and a cue whose\nmoment comes is skipped.",
+            "type": "boolean"
+          },
+          "held_by": {
+            "description": "Who holds them, if they said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "Things to know, like a countdown that is already running although\nnothing is streaming or recording yet.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recent": {
+            "description": "The last cues that fired, failed, were skipped or cancelled, oldest\nfirst (at most 64): what happened while you were away.",
+            "items": {
+              "$ref": "#/components/schemas/FinishedCue"
+            },
+            "type": "array"
+          },
+          "text": {
+            "description": "The whole plan in words, a line per cue in order, with times on the\nengine computer's clock: read this to the person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "cues",
+          "held"
+        ],
+        "type": "object"
+      },
+      "CueOutcome": {
+        "oneOf": [
+          {
+            "enum": [
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "fired",
+            "description": "Its action was done.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "It fired, but its action was refused (`why`).",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "It didn't fire, on purpose (`why`).",
+            "type": "string"
+          }
+        ]
+      },
+      "CueSetParams": {
+        "additionalProperties": false,
+        "description": "`cue_set`'s params.",
+        "properties": {
+          "by": {
+            "description": "Who sets them, shown beside each cue (at most 80 characters), like\nan agent's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cues": {
+            "description": "The cues to add to those already waiting. All of them are set, or\nnone if one has a problem. At most 64 can wait at once.",
+            "items": {
+              "$ref": "#/components/schemas/Cue"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "description": "Set nothing: check the cues and return the whole plan as it would\nbe, in order and in words (`text`), to read back to the person\nbefore setting it.",
+            "type": "boolean"
+          },
+          "replace": {
+            "description": "Replace waiting cues that have the same ids. Without it, an id\nalready waiting is refused, so two agents can't overwrite each\nother's cues by accident.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cues"
+        ],
+        "type": "object"
+      },
+      "CueState": {
+        "description": "What a waiting cue is waiting for.",
+        "oneOf": [
+          {
+            "const": "scheduled",
+            "description": "Its time (`fires_at`): a clock time, or a countdown that is running.",
+            "type": "string"
+          },
+          {
+            "const": "waiting_for_countdown",
+            "description": "Its countdown to start: no scene showing it is on air, or it has\nalready ended and must go on air again.",
+            "type": "string"
+          },
+          {
+            "const": "off_air",
+            "description": "Someone moved on from its countdown before the end. It is skipped at\n`fires_at` unless the countdown is back on air by then.",
+            "type": "string"
+          }
+        ]
+      },
+      "CueWhen": {
+        "description": "When a cue fires.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "This many seconds from now, 1 to 86400 (a day). Changing the\ncomputer's clock doesn't move it; time asleep counts.",
+            "properties": {
+              "after_seconds": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "after_seconds"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At this time, within the next 24 hours: RFC 3339 with its offset\n(`2026-12-21T20:00:00+01:00`), or `20:00` or `20:00:30` for the next\ntime the engine computer's own clock says that.",
+            "properties": {
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "When this countdown reaches 0:00 on air: the id of a text source\nwith `countdown_seconds`. It starts counting when a scene showing it\ngoes on air, and starts again if it leaves and comes back; the cue\nfollows it. If someone moves on to another scene before it ends,\nwhile streaming or recording, the cue is skipped at the time the\ncountdown would have ended, unless it is back on air by then.",
+            "properties": {
+              "countdown_ends": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "countdown_ends"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CuesStatusResult": {
+        "description": "The cues in `status`: absent while none wait and nothing is held.",
+        "properties": {
+          "following": {
+            "description": "The next two after that, in words. See cue_list for the full plan.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "held": {
+            "description": "Whether cues are held (`cue_hold`).",
+            "type": "boolean"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WaitingCueResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one expected first."
+          },
+          "waiting": {
+            "description": "How many cues are waiting (`cue_list` has them all).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "waiting",
+          "held"
         ],
         "type": "object"
       },
@@ -5800,7 +6498,12 @@
           "remote_paired",
           "remote_revoked",
           "remote_disabled",
-          "remote_heartbeat"
+          "remote_heartbeat",
+          "audio_alert",
+          "cue_fired",
+          "cue_skipped",
+          "cues_changed",
+          "cover_changed"
         ],
         "type": "string"
       },
@@ -6017,7 +6720,7 @@
             "type": "object"
           },
           {
-            "description": "A marker was added to the recording.",
+            "description": "A marker was added to the recording or stream.",
             "properties": {
               "label": {
                 "type": "string"
@@ -6029,10 +6732,21 @@
                   "null"
                 ]
               },
+              "show": {
+                "description": "The active show id, if a show is running.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "take": {
+                "description": "The take (1 for the first) whose manifest holds the marker; absent in a stream-only show.",
                 "format": "uint32",
                 "minimum": 0,
-                "type": "integer"
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "time_seconds": {
                 "format": "double",
@@ -6046,7 +6760,6 @@
             "required": [
               "type",
               "label",
-              "take",
               "time_seconds"
             ],
             "type": "object"
@@ -6135,7 +6848,7 @@
             "type": "object"
           },
           {
-            "description": "Every audio source's and the program mix's level (`program`), about\n20 times a second while the live engine runs.",
+            "description": "New measurements for audio sources and the program mix (`program`),\nabout 20 times a second. An interval without samples omits that source.",
             "properties": {
               "levels": {
                 "items": {
@@ -6796,6 +7509,183 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A live audio alert was raised or cleared while streaming or recording\n(talking into a muted mic, a dead mic sending digital silence, or a\nsilent program mix).",
+            "properties": {
+              "kind": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AudioAlertKind"
+                  }
+                ],
+                "description": "Which audio alert condition fired or cleared."
+              },
+              "since": {
+                "description": "When the alert was raised (RFC 3339 UTC timestamp).",
+                "type": "string"
+              },
+              "source": {
+                "description": "The affected microphone source id, or `\"program\"` for\n`silent_program`.",
+                "type": "string"
+              },
+              "state": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AudioAlertState"
+                  }
+                ],
+                "description": "Whether the alert was raised or cleared."
+              },
+              "type": {
+                "const": "audio_alert",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "kind",
+              "source",
+              "state",
+              "since"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A cue's moment came and its action ran, or was refused (`error`;\nalso a `warning`). Each cue fires at most once.",
+            "properties": {
+              "by": {
+                "description": "Who set it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "error": {
+                "description": "Why the action failed. Absent if it was done.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "late_ms": {
+                "description": "How long after its moment, in milliseconds.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "cue_fired",
+                "type": "string"
+              },
+              "words": {
+                "description": "What it did, in words.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "words",
+              "late_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A cue is over without having fired: someone had moved on, cues were\nheld, it was too late, or what it needs is gone (the last two also\nsend a `warning`).",
+            "properties": {
+              "by": {
+                "description": "Who set it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "cue_skipped",
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "words": {
+                "description": "What it was to do, in words.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "why",
+              "words"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Cues were set, cancelled, held or released, or a countdown one waits\nfor started or left the air: read `cue_list` again.",
+            "properties": {
+              "by": {
+                "description": "Who changed them, if they said.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "held": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "cues_changed",
+                "type": "string"
+              },
+              "waiting": {
+                "description": "How many are waiting now.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "type",
+              "waiting",
+              "held"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Cover switched on or off, or a repeated On added microphone\nmuting: `status.cover` at that revision.",
+            "properties": {
+              "cover": {
+                "$ref": "#/components/schemas/CoverStatus"
+              },
+              "type": {
+                "const": "cover_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "cover"
             ],
             "type": "object"
           }
@@ -7727,6 +8617,61 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "FinishedCue": {
+        "description": "A cue that is over.",
+        "properties": {
+          "at": {
+            "description": "When, RFC 3339.",
+            "type": "string"
+          },
+          "by": {
+            "description": "Who set it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_ms": {
+            "description": "For one that fired: how long after its moment the action was done,\nor for actions that take a while (starting a recording), begun.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/CueOutcome"
+          },
+          "why": {
+            "description": "Why it failed or was skipped, or who cancelled it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "words": {
+            "description": "What it was to do, in words.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "words",
+          "outcome",
+          "at"
+        ],
         "type": "object"
       },
       "Fit": {
@@ -12389,21 +13334,37 @@
           "label": {
             "type": "string"
           },
+          "note": {
+            "description": "Why the marker moved to a different take, if the target was already closed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show": {
+            "description": "The active show id, if a show is running.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "take": {
-            "description": "The take (1 for the first) whose manifest holds the marker.",
+            "description": "The take (1 for the first) whose manifest holds the marker; absent in a stream-only show.",
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "time_seconds": {
-            "description": "Where the marker sits on that take's timeline.",
+            "description": "Where the marker sits on that take's timeline (or on the show's clock when streaming only).",
             "format": "double",
             "type": "number"
           }
         },
         "required": [
           "label",
-          "take",
           "time_seconds"
         ],
         "type": "object"
@@ -14249,6 +15210,28 @@
             ],
             "description": "Current scene collection, if any."
           },
+          "cover": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoverStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When and why the program was covered, only while covered."
+          },
+          "cues": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CuesStatusResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The next cues in words, while any wait or are held."
+          },
           "devices": {
             "allOf": [
               {
@@ -14320,7 +15303,7 @@
                 "type": "null"
               }
             ],
-            "description": "Program mix audio level when the live engine is running."
+            "description": "Latest measured program mix level, absent until audio arrives."
           },
           "revision": {
             "description": "The live setup revision (`0` when no setup has been applied).",
@@ -14499,6 +15482,7 @@
             "type": "boolean"
           },
           "peak_db": {
+            "description": "Peak in dBFS from the last measured audio, absent until samples arrive.",
             "format": "double",
             "type": [
               "number",
@@ -14524,6 +15508,7 @@
             ]
           },
           "rms_db": {
+            "description": "RMS in dBFS from the same samples as `peak_db`.",
             "format": "double",
             "type": [
               "number",
@@ -18756,6 +19741,13 @@
             "description": "Scene switches on each other recorded canvas (`[[canvases]]`, #84),\nby canvas id, on the same recording clock.",
             "type": "object"
           },
+          "covers": {
+            "description": "Spans when `cover` hid the program: every program file shows the\ncover then, whatever `scenes` says was on air under it. Absent when\nthere were none, and in older manifests.",
+            "items": {
+              "$ref": "#/components/schemas/CoverSpan"
+            },
+            "type": "array"
+          },
           "duration_seconds": {
             "description": "Length of the session timeline; absent while recording.",
             "format": "double",
@@ -18957,6 +19949,14 @@
               "$ref": "#/components/schemas/VerticalCanvas"
             },
             "type": "array"
+          },
+          "cover": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CoverSettings"
+              }
+            ],
+            "description": "What viewers see and hear while the program is covered (`isocast\ncover on`)."
           },
           "developer": {
             "allOf": [
@@ -19164,6 +20164,14 @@
               "$ref": "#/components/schemas/VerticalCanvasResult"
             },
             "type": "array"
+          },
+          "cover": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CoverSettingsResult"
+              }
+            ],
+            "description": "What viewers see and hear while the program is covered (`isocast\ncover on`)."
           },
           "developer": {
             "allOf": [
@@ -19752,6 +20760,863 @@
         },
         "required": [
           "sharpness"
+        ],
+        "type": "object"
+      },
+      "ShowAlert": {
+        "description": "A notable alert or engine event logged during a show (such as encoder overload,\naudio alerts, cover changes, or fired cues).",
+        "properties": {
+          "data": {
+            "description": "Optional structured payload associated with the event."
+          },
+          "kind": {
+            "description": "Event kind name (e.g. `\"encoder_overload\"`, `\"audio_alert\"`, `\"cover_changed\"`,\n`\"cue_fired\"`).",
+            "type": "string"
+          },
+          "summary": {
+            "description": "Human-readable one-line summary of the event.",
+            "type": "string"
+          },
+          "time_seconds": {
+            "description": "Offset from the show's start when the event occurred, in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "time_seconds",
+          "kind",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "ShowChapter": {
+        "description": "One chapter entry returned by `show_chapters`.",
+        "properties": {
+          "label": {
+            "description": "Sanitized single-line chapter title (scene display name or marker label).",
+            "type": "string"
+          },
+          "section": {
+            "description": "One-based VOD section index; present only when a >90 s stream outage split\nthe stream into multiple sections.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time_seconds": {
+            "description": "Seconds from the start of the chosen clock (or of its VOD section after an\noutage longer than 90 seconds).",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "time_seconds",
+          "label"
+        ],
+        "type": "object"
+      },
+      "ShowChapters": {
+        "description": "Result of `show_chapters`.",
+        "properties": {
+          "chapters": {
+            "description": "Structured chapter entries in chronological order.",
+            "items": {
+              "$ref": "#/components/schemas/ShowChapter"
+            },
+            "type": "array"
+          },
+          "clock": {
+            "description": "Resolved clock id used for the chapter timestamps.",
+            "type": "string"
+          },
+          "notes": {
+            "default": [],
+            "description": "Explanations and caveats (fewer than 3 chapters, reconnect gaps, >90 s\nsection splits, merged short scenes, clamped retroactive markers).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "show": {
+            "description": "Resolved show id.",
+            "type": "string"
+          },
+          "text": {
+            "description": "YouTube-ready chapter text (`00:00 Label` lines). Empty when fewer than 3\nchapters exist (YouTube ignores lists with fewer than 3 chapters); check\n`notes` for the reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "show",
+          "clock",
+          "text",
+          "chapters",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "ShowChaptersParams": {
+        "additionalProperties": false,
+        "description": "Parameters for `show_chapters`.",
+        "properties": {
+          "clock": {
+            "description": "Output clock whose timestamps to compute: a stream destination id (such as\n`\"main\"`, `\"youtube\"`, or `\"vertical:main\"`) or a recording take (such as\n`\"take-1\"`). For a destination named like a take, use `\"stream/take-1\"`.\nOmit to pick `\"main\"` if present, else the first stream\ndestination, else the first recording take.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include": {
+            "description": "Which sources contribute chapters: any non-empty subset of `\"markers\"` and\n`\"scenes\"`. Defaults to `[\"markers\", \"scenes\"]`.",
+            "items": {
+              "$ref": "#/components/schemas/ChapterSource"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "min_seconds": {
+            "description": "Minimum chapter length in seconds (default 10, YouTube's minimum). Shorter\nscenes merge into the preceding chapter. At the start, the first scene\nthat lasts this long names the chapter at 00:00.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "show": {
+            "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ShowClockInfo": {
+        "description": "One output timeline within a show (a stream destination or a recording take).\nPass `id` as `clock` to `show_chapters` to get timestamps aligned to this output.",
+        "properties": {
+          "audio_dropouts": {
+            "default": 0,
+            "description": "Audio dropouts reported by this output, excluding stream outages.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "canvas": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CanvasId"
+              }
+            ],
+            "description": "Which canvas this output carried (`main`, `vertical`, or a custom canvas id)."
+          },
+          "dropped_frames": {
+            "default": 0,
+            "description": "Video frames dropped by this output.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_seconds": {
+            "description": "Length of this output's timeline in seconds (for takes, pauses excluded).",
+            "format": "double",
+            "type": "number"
+          },
+          "ended_reason": {
+            "description": "Error or interruption reason if this output did not finish cleanly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "frames_sent": {
+            "description": "Video frames sent over this stream; absent for recording takes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Clock id to pass to `show_chapters { clock }` (e.g. `\"main\"`, `\"youtube\"`,\n`\"vertical:main\"`, or `\"take-1\"`). Destinations named like takes use\na `stream/` prefix (e.g. `\"stream/take-1\"`).",
+            "type": "string"
+          },
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ShowClockKind"
+              }
+            ],
+            "description": "Whether this clock belongs to a stream destination or a recording take."
+          },
+          "label": {
+            "description": "Human-readable label for this output (e.g. `\"main (twitch)\"` or `\"Take 1\"`).",
+            "type": "string"
+          },
+          "manifest": {
+            "description": "Path to the take's `.session.json` manifest, for recording takes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outage_frames": {
+            "default": 0,
+            "description": "Encoded video frames discarded during stream outages (0 for takes).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outage_seconds": {
+            "default": 0.0,
+            "description": "Total seconds spent reconnecting on this stream (0 for takes).",
+            "format": "double",
+            "type": "number"
+          },
+          "paused_seconds": {
+            "default": 0.0,
+            "description": "Total time paused on this take clock in seconds (always 0 for streams).",
+            "format": "double",
+            "type": "number"
+          },
+          "project": {
+            "description": "Project id recorded into, for recording takes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reconnects": {
+            "default": 0,
+            "description": "Successful reconnects on this stream (0 for takes).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamService"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Streaming service for stream clocks; absent for recording takes."
+          },
+          "start_offset_seconds": {
+            "description": "When this output's clock 00:00 began relative to the show's start, in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "start_offset_seconds",
+          "duration_seconds",
+          "paused_seconds",
+          "dropped_frames",
+          "outage_frames",
+          "outage_seconds",
+          "audio_dropouts",
+          "reconnects"
+        ],
+        "type": "object"
+      },
+      "ShowClockKind": {
+        "description": "What kind of output clock a [`ShowClockInfo`] represents.",
+        "oneOf": [
+          {
+            "const": "stream",
+            "description": "A live stream destination (continuous across recording pauses).",
+            "type": "string"
+          },
+          {
+            "const": "take",
+            "description": "A recording take (excludes recording pauses).",
+            "type": "string"
+          }
+        ]
+      },
+      "ShowDrops": {
+        "description": "Aggregate frame and audio loss counters for a show.",
+        "properties": {
+          "audio_dropouts": {
+            "description": "Total audio dropouts across streams and recording files, excluding stream outages.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "by_output": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "Dropped video frames broken down by output id or recorded file.",
+            "type": "object"
+          },
+          "recording": {
+            "description": "Dropped video frames across recording files.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stream": {
+            "description": "Dropped video frames across stream destinations.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Total dropped video frames across streams and recording files.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "stream",
+          "recording",
+          "audio_dropouts",
+          "by_output"
+        ],
+        "type": "object"
+      },
+      "ShowGetParams": {
+        "additionalProperties": false,
+        "description": "Parameters for `show_get`.",
+        "properties": {
+          "show": {
+            "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ShowList": {
+        "description": "Result of `show_list`.",
+        "properties": {
+          "retention_limit": {
+            "description": "Maximum finished/interrupted shows kept on disk before older logs are pruned.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shows": {
+            "description": "Shows ordered newest first (any currently live show appears first).",
+            "items": {
+              "$ref": "#/components/schemas/ShowListItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Total shows currently available (saved on disk plus any live show).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shows",
+          "total",
+          "retention_limit"
+        ],
+        "type": "object"
+      },
+      "ShowListItem": {
+        "description": "One show in `show_list`'s response.",
+        "properties": {
+          "collection": {
+            "description": "Scene collection id when the show started, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destinations": {
+            "default": [],
+            "description": "Stream destination clock ids active during this show (e.g. `\"main\"`, `\"youtube\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dropped_frames": {
+            "description": "Total dropped video frames across streams and recording files in this show.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_seconds": {
+            "description": "Elapsed length of the show in seconds (monotonic clock).",
+            "format": "double",
+            "type": "number"
+          },
+          "ended_at": {
+            "description": "Wall-clock end time (RFC 3339); absent while the show is live.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Unique, sortable show identifier to pass to `show_get` or `show_chapters`.",
+            "type": "string"
+          },
+          "marker_count": {
+            "description": "Number of markers placed in this show.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outage_count": {
+            "description": "Number of stream disconnect/reconnect outages observed in this show.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scene_change_count": {
+            "description": "Number of main-canvas scene switches recorded in this show.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setup": {
+            "description": "Setup name when the show started, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "Wall-clock start time (RFC 3339). Offsets inside the show use a monotonic\nclock and do not shift if the wall clock changes or crosses midnight.",
+            "type": "string"
+          },
+          "status": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ShowStatus"
+              }
+            ],
+            "description": "Whether this show is currently live, finished cleanly, or interrupted."
+          },
+          "takes": {
+            "default": [],
+            "description": "Recording take clock ids recorded during this show (e.g. `\"take-1\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warning_count": {
+            "description": "Number of warnings recorded during this show.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "started_at",
+          "duration_seconds",
+          "destinations",
+          "takes",
+          "marker_count",
+          "scene_change_count",
+          "dropped_frames",
+          "outage_count",
+          "warning_count"
+        ],
+        "type": "object"
+      },
+      "ShowListParams": {
+        "additionalProperties": false,
+        "description": "Parameters for `show_list`.",
+        "properties": {
+          "limit": {
+            "description": "Maximum number of shows to return, newest first (1–200; default 20).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ShowMarker": {
+        "description": "A marker placed during a show.",
+        "properties": {
+          "back_seconds": {
+            "description": "If `back_seconds` was passed when placing this marker, how many seconds back\nfrom the trigger moment it was shifted.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "clocks": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "default": {},
+            "description": "Offset in seconds on each active output clock (`clock_id -> seconds`).",
+            "type": "object"
+          },
+          "label": {
+            "description": "Marker label as recorded.",
+            "type": "string"
+          },
+          "take": {
+            "description": "Recording take number whose manifest also recorded this marker, if any.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "take_time_seconds": {
+            "description": "Offset on that take's timeline in seconds, if recorded.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "time_seconds": {
+            "description": "Offset from the show's start, in seconds (after applying `back_seconds` and\nclamping to `>= 0`).",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "time_seconds",
+          "clocks"
+        ],
+        "type": "object"
+      },
+      "ShowOutage": {
+        "description": "One stream disconnect/reconnect outage observed during a show.",
+        "properties": {
+          "clocks": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "Disconnect start on each active output clock (`clock_id -> seconds`).",
+            "type": "object"
+          },
+          "destination": {
+            "description": "Stream destination clock id that disconnected (e.g. `\"main\"`).",
+            "type": "string"
+          },
+          "duration_seconds": {
+            "description": "Length of the outage in seconds.",
+            "format": "double",
+            "type": "number"
+          },
+          "ended_at_seconds": {
+            "description": "Offset from the show's start when the stream reconnected or stopped, in seconds;\nabsent while still reconnecting.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Error category when the connection dropped, if any. Private server details are omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recovered": {
+            "description": "True if the stream reconnected and returned to live; false if it failed,\nstopped, or is still reconnecting.",
+            "type": "boolean"
+          },
+          "started_at_seconds": {
+            "description": "Offset from the show's start when the disconnect began, in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "destination",
+          "started_at_seconds",
+          "duration_seconds",
+          "recovered"
+        ],
+        "type": "object"
+      },
+      "ShowReplay": {
+        "description": "A replay clip saved during a show.",
+        "properties": {
+          "canvas": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CanvasId"
+              }
+            ],
+            "description": "Which canvas's replay buffer saved this clip."
+          },
+          "path": {
+            "description": "Saved file path.",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "Playable length of the saved clip, in seconds.",
+            "format": "double",
+            "type": "number"
+          },
+          "time_seconds": {
+            "description": "Offset from the show's start when the replay was saved, in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "time_seconds",
+          "path",
+          "seconds"
+        ],
+        "type": "object"
+      },
+      "ShowSceneTime": {
+        "description": "Time spent on air in one scene during a show (main canvas).",
+        "properties": {
+          "name": {
+            "description": "Display name of the scene (falls back to the scene id if unnamed; preserved\neven if the scene was deleted mid-show, and updated if renamed mid-show).",
+            "type": "string"
+          },
+          "scene": {
+            "description": "Stable scene id from the setup.",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "Total seconds this scene spent on air during the show.",
+            "format": "double",
+            "type": "number"
+          },
+          "switches": {
+            "description": "How many times this scene went on air (including being on air at show start).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene",
+          "name",
+          "seconds",
+          "switches"
+        ],
+        "type": "object"
+      },
+      "ShowStatus": {
+        "description": "Lifecycle state of a show log.",
+        "oneOf": [
+          {
+            "const": "live",
+            "description": "At least one stream or recording in this show is still active.",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "description": "All streams and recordings in this show stopped cleanly.",
+            "type": "string"
+          },
+          {
+            "const": "interrupted",
+            "description": "The engine exited or crashed before the show finished; recovered on disk\nor closed on the next daemon start.",
+            "type": "string"
+          }
+        ]
+      },
+      "ShowSummary": {
+        "description": "Full post-stream (or live) summary returned by `show_get`.",
+        "properties": {
+          "alerts": {
+            "default": [],
+            "description": "Notable alerts and engine events (encoder overload, audio alerts, cover, cues).",
+            "items": {
+              "$ref": "#/components/schemas/ShowAlert"
+            },
+            "type": "array"
+          },
+          "clocks": {
+            "default": [],
+            "description": "Available output clocks (each stream destination and recording take).",
+            "items": {
+              "$ref": "#/components/schemas/ShowClockInfo"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "description": "Scene collection id at show start, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dropped_frames": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ShowDrops"
+              }
+            ],
+            "description": "Dropped video frames and audio dropouts across outputs."
+          },
+          "duration_seconds": {
+            "description": "Total show length in seconds (monotonic clock).",
+            "format": "double",
+            "type": "number"
+          },
+          "ended_at": {
+            "description": "Wall-clock end time (RFC 3339); absent while live.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Unique show identifier.",
+            "type": "string"
+          },
+          "markers": {
+            "default": [],
+            "description": "Markers placed during the show, in chronological order.",
+            "items": {
+              "$ref": "#/components/schemas/ShowMarker"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "default": [],
+            "description": "Additional notes about the show log (for example, crash recovery or disk-write\nfallback).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outages": {
+            "default": [],
+            "description": "Stream outages and reconnects observed during the show.",
+            "items": {
+              "$ref": "#/components/schemas/ShowOutage"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "description": "Profile id at show start, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replays": {
+            "default": [],
+            "description": "Replays saved during the show, in chronological order.",
+            "items": {
+              "$ref": "#/components/schemas/ShowReplay"
+            },
+            "type": "array"
+          },
+          "scenes": {
+            "default": [],
+            "description": "Time spent on air per main-canvas scene, ordered by longest duration first.",
+            "items": {
+              "$ref": "#/components/schemas/ShowSceneTime"
+            },
+            "type": "array"
+          },
+          "setup": {
+            "description": "Setup name at show start, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "Wall-clock start time (RFC 3339).",
+            "type": "string"
+          },
+          "status": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ShowStatus"
+              }
+            ],
+            "description": "Whether the show is live, finished cleanly, or interrupted."
+          },
+          "warnings": {
+            "default": [],
+            "description": "Warnings raised during the show.",
+            "items": {
+              "$ref": "#/components/schemas/ShowWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "started_at",
+          "duration_seconds",
+          "clocks",
+          "scenes",
+          "markers",
+          "replays",
+          "dropped_frames",
+          "outages",
+          "warnings",
+          "alerts",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "ShowWarning": {
+        "description": "A warning logged during a show.",
+        "properties": {
+          "clocks": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "Offset in seconds on each active output clock (`clock_id -> seconds`).",
+            "type": "object"
+          },
+          "message": {
+            "description": "Warning message.",
+            "type": "string"
+          },
+          "time_seconds": {
+            "description": "Offset from the show's start when the warning occurred, in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "time_seconds",
+          "message"
         ],
         "type": "object"
       },
@@ -21304,6 +23169,13 @@
       },
       "StatusResult": {
         "properties": {
+          "audio_alerts": {
+            "description": "Currently active live audio alerts while streaming or recording\n(talking into a muted mic, dead mic, or silent program).",
+            "items": {
+              "$ref": "#/components/schemas/AudioAlert"
+            },
+            "type": "array"
+          },
           "canvases": {
             "description": "Every canvas besides the main one (`[vertical]` first, then\n`[[canvases]]`, #84): its size, scene, preview, streams, replay\nbuffer and recording. The `vertical_*` fields above stay for clients\nof the vertical canvas alone.",
             "items": {
@@ -21322,6 +23194,17 @@
             ],
             "description": "The scene collection and profile in use, once there is a live setup."
           },
+          "cover": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoverStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether everything viewers see is hidden (`cover`), since when and\nwhy. Absent only from an engine older than this feature."
+          },
           "cpu_percent": {
             "description": "How much of this Mac's processor isocastd used lately, in percent\nof all its cores (as OBS's status bar shows it): measured between\nreadings at least a second apart.",
             "format": "double",
@@ -21329,6 +23212,17 @@
               "number",
               "null"
             ]
+          },
+          "cues": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CuesStatusResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The cues waiting to fire (`cue_set`), whether they are held, and the\nnext one. Absent while none wait and nothing is held."
           },
           "daemon": {
             "anyOf": [
@@ -22386,7 +24280,7 @@
         "properties": {
           "audio_dropouts": {
             "default": 0,
-            "description": "Program mix chunks lost before encoding plus encoded AAC packets\ndiscarded during congestion/reconnects. These are stream-only losses.",
+            "description": "Program mix chunks lost before encoding plus encoded AAC packets\ndiscarded by congestion. Audio lost to a reconnect is part of the outage.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -22611,7 +24505,7 @@
         "properties": {
           "audio_dropouts": {
             "default": 0,
-            "description": "Program mix chunks lost before encoding plus encoded AAC packets\ndiscarded during congestion/reconnects. These are stream-only losses.",
+            "description": "Program mix chunks lost before encoding plus encoded AAC packets\ndiscarded by congestion. Audio lost to a reconnect is part of the outage.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -23052,6 +24946,10 @@
               }
             ],
             "description": "The canvas it went on air on, unless the main one."
+          },
+          "covered": {
+            "description": "The program is covered (`cover`), so viewers don't see `scene` yet:\nit is what the canvas shows once uncovered.",
+            "type": "boolean"
           },
           "preview": {
             "description": "The scene in preview, if any.",
@@ -25579,6 +27477,86 @@
         ],
         "type": "object"
       },
+      "WaitingCueResult": {
+        "description": "A cue that hasn't fired yet.",
+        "properties": {
+          "by": {
+            "description": "Who set it: the `by` it was set with and, for a client on another\ncomputer or a plugin, that one's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "do": {
+            "$ref": "#/components/schemas/CueActionResult"
+          },
+          "fires_at": {
+            "description": "When it is expected to fire (or, for `off_air`, to be skipped): RFC\n3339 on the engine computer's clock. Absent until its countdown\nstarts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "only_if_scene": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "problem": {
+            "description": "Why it would be skipped if its moment came now, like a scene that\nwas deleted. Checked again when it fires, so an undo puts it right.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seconds_left": {
+            "description": "Seconds from now to `fires_at`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "set_at": {
+            "description": "When it was set, RFC 3339.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CueState"
+          },
+          "when": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CueWhen"
+              }
+            ],
+            "description": "`when`, `do` and `only_if_scene` as they were set."
+          },
+          "words": {
+            "description": "The whole cue in words, with names instead of ids.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "when",
+          "do",
+          "words",
+          "state",
+          "set_at"
+        ],
+        "type": "object"
+      },
       "WatchParams": {
         "additionalProperties": false,
         "description": "Parameters of `watch`: which kinds of events (their `type`) to send.\nAn event is sent when `kinds` (if given) lists its kind and `except`\ndoesn't.",
@@ -26720,10 +28698,22 @@
       "summary": "Resume the same take and files."
     },
     {
-      "description": "Mark this moment in the running recording. Returns [`Marked`].",
+      "description": "Mark this moment (or `back_seconds` earlier) in the running recording or stream. Returns [`Marked`].",
       "name": "marker",
       "paramStructure": "by-name",
       "params": [
+        {
+          "description": "Shift the marker this many seconds earlier, up to the start of the show or recording.\nIf the target take is already closed, use the start of the current take.",
+          "name": "back_seconds",
+          "schema": {
+            "description": "Shift the marker this many seconds earlier, up to the start of the show or recording.\nIf the target take is already closed, use the start of the current take.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
         {
           "name": "label",
           "required": true,
@@ -26738,10 +28728,18 @@
           "$ref": "#/components/schemas/Marked"
         }
       },
-      "summary": "Mark this moment in the running recording.",
+      "summary": "Mark this moment (or `back_seconds` earlier) in the running recording or stream.",
       "x-isocast-params": {
         "additionalProperties": false,
         "properties": {
+          "back_seconds": {
+            "description": "Shift the marker this many seconds earlier, up to the start of the show or recording.\nIf the target take is already closed, use the start of the current take.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "label": {
             "type": "string"
           }
@@ -31042,6 +33040,150 @@
       "summary": "The templates `template_apply` can make a stream setup from, with the scenes and options of each."
     },
     {
+      "description": "List recent show logs, newest first. Returns [`ShowList`](crate::show_log::ShowList).",
+      "name": "show_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Maximum number of shows to return, newest first (1–200; default 20).",
+          "name": "limit",
+          "schema": {
+            "description": "Maximum number of shows to return, newest first (1–200; default 20).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "ShowList",
+        "schema": {
+          "$ref": "#/components/schemas/ShowList"
+        }
+      },
+      "summary": "List recent show logs, newest first.",
+      "x-isocast-params": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ShowListParams"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    {
+      "description": "Post-stream (or live) summary of a show: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts. Returns [`ShowSummary`](crate::show_log::ShowSummary).",
+      "name": "show_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+          "name": "show",
+          "schema": {
+            "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "ShowSummary",
+        "schema": {
+          "$ref": "#/components/schemas/ShowSummary"
+        }
+      },
+      "summary": "Post-stream (or live) summary of a show: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts.",
+      "x-isocast-params": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ShowGetParams"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    {
+      "description": "YouTube-ready chapters generated from a show's scenes and markers on a chosen destination or take clock. Returns [`ShowChapters`](crate::show_log::ShowChapters).",
+      "name": "show_chapters",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Output clock whose timestamps to compute: a stream destination id (such as\n`\"main\"`, `\"youtube\"`, or `\"vertical:main\"`) or a recording take (such as\n`\"take-1\"`). For a destination named like a take, use `\"stream/take-1\"`.\nOmit to pick `\"main\"` if present, else the first stream\ndestination, else the first recording take.",
+          "name": "clock",
+          "schema": {
+            "description": "Output clock whose timestamps to compute: a stream destination id (such as\n`\"main\"`, `\"youtube\"`, or `\"vertical:main\"`) or a recording take (such as\n`\"take-1\"`). For a destination named like a take, use `\"stream/take-1\"`.\nOmit to pick `\"main\"` if present, else the first stream\ndestination, else the first recording take.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Which sources contribute chapters: any non-empty subset of `\"markers\"` and\n`\"scenes\"`. Defaults to `[\"markers\", \"scenes\"]`.",
+          "name": "include",
+          "schema": {
+            "description": "Which sources contribute chapters: any non-empty subset of `\"markers\"` and\n`\"scenes\"`. Defaults to `[\"markers\", \"scenes\"]`.",
+            "items": {
+              "$ref": "#/components/schemas/ChapterSource"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Minimum chapter length in seconds (default 10, YouTube's minimum). Shorter\nscenes merge into the preceding chapter. At the start, the first scene\nthat lasts this long names the chapter at 00:00.",
+          "name": "min_seconds",
+          "schema": {
+            "description": "Minimum chapter length in seconds (default 10, YouTube's minimum). Shorter\nscenes merge into the preceding chapter. At the start, the first scene\nthat lasts this long names the chapter at 00:00.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+          "name": "show",
+          "schema": {
+            "description": "Show id from `show_list`; omit for the live show or, when idle, the most\nrecent show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "ShowChapters",
+        "schema": {
+          "$ref": "#/components/schemas/ShowChapters"
+        }
+      },
+      "summary": "YouTube-ready chapters generated from a show's scenes and markers on a chosen destination or take clock.",
+      "x-isocast-params": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ShowChaptersParams"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    {
       "description": "Make a whole stream setup from a template and this machine's devices:\n`stream-starter` has Starting soon, Live (screen with camera), Camera,\nBe right back and Ending, with optional Twitch chat, music and\ncountdown, laid out for the canvas and for the vertical and other\ncanvases there are. It becomes a new scene collection, or is added to\nthe current one without changing anything there (`target: \"merge\"`).\nA missing device never fails it: `missing` says what stands in.\n`dry_run` changes nothing and returns the setup. Returns\n[`TemplateApplied`](crate::template::TemplateApplied).",
       "name": "template_apply",
       "paramStructure": "by-name",
@@ -31223,6 +33365,196 @@
       "summary": "Apply a change, wait event-driven until every touched source is running or failed, check problems and return a labelled contact sheet of changed scenes (all scenes if the canvas changed).",
       "x-isocast-params": {
         "$ref": "#/components/schemas/ApplyCheckedParams"
+      }
+    },
+    {
+      "description": "Queue actions for the engine to run by itself: after some seconds, at\na time, or when an on-screen countdown ends (`countdown_ends`), so\nyou can plan a run of show and disconnect. Each fires once. `dry_run`\nsets nothing and returns the whole plan in words to read back first.\nCues never resume after a restart. After a crash, `cue_list.recent`\nreports lost cues as skipped. Returns [`CueList`](crate::cues::CueList).",
+      "name": "cue_set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who sets them, shown beside each cue (at most 80 characters), like\nan agent's name.",
+          "name": "by",
+          "schema": {
+            "description": "Who sets them, shown beside each cue (at most 80 characters), like\nan agent's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The cues to add to those already waiting. All of them are set, or\nnone if one has a problem. At most 64 can wait at once.",
+          "name": "cues",
+          "required": true,
+          "schema": {
+            "description": "The cues to add to those already waiting. All of them are set, or\nnone if one has a problem. At most 64 can wait at once.",
+            "items": {
+              "$ref": "#/components/schemas/Cue"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Set nothing: check the cues and return the whole plan as it would\nbe, in order and in words (`text`), to read back to the person\nbefore setting it.",
+          "name": "dry_run",
+          "schema": {
+            "description": "Set nothing: check the cues and return the whole plan as it would\nbe, in order and in words (`text`), to read back to the person\nbefore setting it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Replace waiting cues that have the same ids. Without it, an id\nalready waiting is refused, so two agents can't overwrite each\nother's cues by accident.",
+          "name": "replace",
+          "schema": {
+            "description": "Replace waiting cues that have the same ids. Without it, an id\nalready waiting is refused, so two agents can't overwrite each\nother's cues by accident.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "CueList",
+        "schema": {
+          "$ref": "#/components/schemas/CueListResult"
+        }
+      },
+      "summary": "Queue actions for the engine to run by itself: after some seconds, at a time, or when an on-screen countdown ends (`countdown_ends`), so you can plan a run of show and disconnect.",
+      "x-isocast-params": {
+        "$ref": "#/components/schemas/CueSetParams"
+      }
+    },
+    {
+      "description": "The waiting cues in order and in words, whether they are held, and\nwhat became of the latest ones. Returns\n[`CueList`](crate::cues::CueList).",
+      "name": "cue_list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "CueList",
+        "schema": {
+          "$ref": "#/components/schemas/CueListResult"
+        }
+      },
+      "summary": "The waiting cues in order and in words, whether they are held, and what became of the latest ones."
+    },
+    {
+      "description": "Cancel a waiting cue by id, or every one with `all`. Returns\n[`CueList`](crate::cues::CueList).",
+      "name": "cue_cancel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Or `true` to cancel every waiting cue, whoever set it.",
+          "name": "all",
+          "schema": {
+            "description": "Or `true` to cancel every waiting cue, whoever set it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Who cancels, for the record (at most 80 characters).",
+          "name": "by",
+          "schema": {
+            "description": "Who cancels, for the record (at most 80 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The waiting cue to cancel.",
+          "name": "id",
+          "schema": {
+            "description": "The waiting cue to cancel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "CueList",
+        "schema": {
+          "$ref": "#/components/schemas/CueListResult"
+        }
+      },
+      "summary": "Cancel a waiting cue by id, or every one with `all`.",
+      "x-isocast-params": {
+        "$ref": "#/components/schemas/CueCancelParams"
+      }
+    },
+    {
+      "description": "Hold every cue (`on: true`) or release them (`on: false`). Holding\nmoves nothing: a cue whose moment comes while held is skipped, and\nreleasing never fires the ones that were missed. Returns\n[`CueList`](crate::cues::CueList).",
+      "name": "cue_hold",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who holds or releases, for the record (at most 80 characters).",
+          "name": "by",
+          "schema": {
+            "description": "Who holds or releases, for the record (at most 80 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "`true`: nothing fires until released. Times and countdowns keep\nrunning, and a cue whose moment comes meanwhile is skipped, never\nfired late. `false`: let the cues still waiting fire again.",
+          "name": "on",
+          "required": true,
+          "schema": {
+            "description": "`true`: nothing fires until released. Times and countdowns keep\nrunning, and a cue whose moment comes meanwhile is skipped, never\nfired late. `false`: let the cues still waiting fire again.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "CueList",
+        "schema": {
+          "$ref": "#/components/schemas/CueListResult"
+        }
+      },
+      "summary": "Hold every cue (`on: true`) or release them (`on: false`).",
+      "x-isocast-params": {
+        "$ref": "#/components/schemas/CueHoldParams"
+      }
+    },
+    {
+      "description": "Hide everything viewers see, at once, or put it back. `on: true`\nhard-cuts every canvas's program (so every recording's program file,\nstream, program projector and the virtual camera, whatever it shows)\nto `cover.scene`, or black, and mutes the microphones\n(`cover.mute`), in Studio Mode too, ending any transition. It\nreturns once every running canvas has drawn a covered frame, and it\nis never refused. `on: false` shows each canvas's scene again and\nlifts the mute; the setup never changes. While covered,\n`switch_scene` and `take` choose what comes back, and their reply\nsays `covered: true`. It lasts until turned off, even across an\nengine crash or restart. What can't be hidden: what was already\nsent, the replay buffer's seconds from before, ISO files (they keep\nrecording the sources), and previews of a source, scene or the\nstaged preview. Returns [`Covered`](crate::cover::Covered).",
+      "name": "cover",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "True hides every canvas and mutes the microphones now; false shows\nwhat each canvas has on air again and lifts the mute.",
+          "name": "on",
+          "required": true,
+          "schema": {
+            "description": "True hides every canvas and mutes the microphones now; false shows\nwhat each canvas has on air again and lifts the mute.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Why, for the people and agents who see `status.cover` (like \".env\nopened\"). Never shown to viewers. Cut to 200 characters. Ignored\nwith `on: false`.",
+          "name": "reason",
+          "schema": {
+            "description": "Why, for the people and agents who see `status.cover` (like \".env\nopened\"). Never shown to viewers. Cut to 200 characters. Ignored\nwith `on: false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "Covered",
+        "schema": {
+          "$ref": "#/components/schemas/Covered"
+        }
+      },
+      "summary": "Hide everything viewers see, at once, or put it back.",
+      "x-isocast-params": {
+        "$ref": "#/components/schemas/CoverParams"
       }
     }
   ],

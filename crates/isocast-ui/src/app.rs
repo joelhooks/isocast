@@ -647,7 +647,11 @@ impl App {
             | Event::RemotePaired { .. }
             | Event::RemoteRevoked { .. }
             | Event::RemoteDisabled
-            | Event::RemoteHeartbeat => {}
+            | Event::RemoteHeartbeat
+            | Event::AudioAlert { .. }
+            | Event::CoverChanged { .. } => {}
+            // The Rune app shows cues.
+            Event::CueFired { .. } | Event::CueSkipped { .. } | Event::CuesChanged { .. } => {}
         }
         for area in self.areas() {
             area.event(self, &event);

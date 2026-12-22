@@ -270,7 +270,88 @@ the options; the methods are `template_list` and `template_apply`.
   draw their own buttons.
 - The microphone and desktop audio are heard only in Live and Camera
   (`audio.follow_scene`), so a break never broadcasts the room.
-- The countdown starts each time Starting soon goes on air.
+- The countdown starts each time Starting soon goes on air. To go to Live by
+  itself when it ends: `isocast cue set --when-countdown-ends countdown
+  --switch live` ([cues](cues.md)).
+
+## Cover: hide everything at once
+
+When something private is on screen, **Cover** in the app's Controls dock
+hides it from every viewer and mutes the microphones; **Uncover** puts it
+back. Settings › Cover has the scene viewers see, the mute and the hotkey.
+From the CLI:
+
+```sh
+isocast cover on --reason ".env opened"
+isocast cover off
+isocast cover status
+```
+
+`cover on` cuts every canvas to the cover, whatever is on air and in Studio
+Mode too: its streams, its recording's program file, program projectors and
+the virtual camera (even one showing a source or a scene directly). It ends
+any transition and mutes the microphones. Running outputs usually show the
+cover within two or three frames. The reply also tells you if the engine
+could save the change for a restart. `cover off` shows each canvas's scene
+again and lifts the mute; the setup never changes. The method is `cover`,
+the MCP tool `cover`, and the hotkey actions `cover.on`, `cover.off` and
+`cover.toggle`.
+
+When you uncover a scene with a screen, window or application, viewers keep
+seeing the cover (or black) until each of those sources supplies a picture
+captured since you uncovered. A virtual camera showing a screen directly
+waits too. The microphone mute lifts immediately. Any microphone audio still
+queued from before the mute is discarded, even if you change its sync offset.
+
+On macOS, Isocast requests a fresh picture of the same target so even a
+motionless screen can return. On X11 it wakes the capture thread for another
+read. Windows and PipeWire wait for the next frame from the system. If the
+system sends no updates, the cover can stay up until something changes on
+screen. PipeWire frames without a reliable capture time can't release the
+cover. A timeout never brings back an old picture.
+
+```toml
+[cover]
+scene = "brb"   # what viewers see; leave it out for black
+mute = true     # mute the microphones too (default)
+```
+
+A cover scene can't show a screen, window or application source, not even
+hidden, or through a nested scene or a mask: the setup is refused. Music in
+the program plays on if the cover scene shows its source, or if it isn't tied
+to a scene.
+
+While it is covered:
+
+- `switch_scene`, `take` and changes to the setup choose what comes back, and
+  never uncover. A switch's reply says `covered: true`.
+- `status.scene` is the scene that comes back; `status.cover` says what viewers
+  see, since when and why. A `cover_changed` event follows each change.
+  Each has a `cover.revision` that increases for the life of the daemon.
+  Ignore older revisions on other connections. If another change wins
+  while a call waits, its reply reports the latest state and a warning.
+- Repeating On with `cover.mute` newly enabled mutes microphones, returns
+  `changed: true` and sends `cover_changed`. The reason and start time stay
+  the same. Turning the preference off never unmutes an active cover.
+- It stays on until someone turns it off, even if the engine crashes or
+  restarts. Outputs and the recovery file share a one-second deadline.
+  `shown_after_ms` measures only the outputs. A restart protection warning
+  means the last change may not survive a crash. Once storage responds,
+  confirm the state you want with `isocast cover on` or `isocast cover off`.
+  The toggle hotkey would reverse it.
+- A take's manifest lists the covered spans in `covers`.
+
+What it can't do:
+
+- **Recall what was sent.** Pictures and sound still waiting to be sent, usually
+  the last quarter of a second, never are; viewers keep the last picture they
+  got for that moment. What the service already has, it has.
+- **Hide it from your own files.** ISO files keep recording the screen and the
+  microphones, and the replay buffer still holds the seconds before.
+- **Hide your own previews** of a source, a scene or the staged preview, or a
+  projector showing one of those.
+- **Mute other sound.** Desktop and application audio stay in the mix, unless
+  they follow a scene.
 
 ## Twitch chat
 

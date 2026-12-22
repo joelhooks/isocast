@@ -65,7 +65,7 @@ pub(super) fn local(v: &HistoryVersion) -> Option<DateTime<Local>> {
         .map(|at| at.with_timezone(&Local))
 }
 
-pub(super) fn day(date: NaiveDate, today: NaiveDate) -> String {
+pub(crate) fn day(date: NaiveDate, today: NaiveDate) -> String {
     match (today - date).num_days() {
         0 => "Today".into(),
         1 => "Yesterday".into(),

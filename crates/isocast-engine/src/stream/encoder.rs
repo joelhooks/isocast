@@ -52,7 +52,7 @@ pub(crate) trait Sink: Send + Sync {
     fn encoder_dropped(&self, frames: u64);
     /// A keyframe someone asked for (see [`Subscription::request_keyframe`])
     /// was asked of the frame at `at`.
-    fn keyframe_requested(&self, _at: Time) {}
+    fn keyframe_requested(&self, _at: Time, _cover: u64) {}
     /// Encoded media, in time order. Video starts wherever the encoder is
     /// when the sink joins, so it may not start with a keyframe.
     fn push(&self, ready: &[Media]);
@@ -405,17 +405,24 @@ fn encode<P: Platform>(
     let mut live = false;
     let mut tap = Some(tap);
     let platform = program.platform();
-    let mut add_audio = |samples: &[f32], vod: Option<&[f32]>, pts, order: &mut Interleaver| {
-        track.add(
-            samples,
-            vod.filter(|_| hub.sinks().iter().any(|(_, sink)| sink.wants_vod())),
-            pts,
-            || platform.create_audio_encoder(&spec.audio),
-            order,
-        )
-    };
+    let mut add_audio =
+        |samples: &[f32], vod: Option<&[f32]>, pts, cover, order: &mut Interleaver| {
+            track.add(
+                samples,
+                vod.filter(|_| hub.sinks().iter().any(|(_, sink)| sink.wants_vod())),
+                pts,
+                cover,
+                || platform.create_audio_encoder(&spec.audio),
+                order,
+            )
+        };
     let mut encoder = Some(video);
     let mut resume_idr = false;
+    // Low-latency H.264 emits in presentation order. An asynchronous
+    // completion before this PTS still belongs to an older generation.
+    let mut generation = 0;
+    let mut synced = 0;
+    let mut first = Time::from_nanos(i64::MIN);
     let mut retry = None;
     'worker: loop {
         retune
@@ -492,9 +499,13 @@ fn encode<P: Platform>(
             // frames arrive. AAC and the connected RTMP sender keep their clocks.
             match packet {
                 Ok(Packet::Audio {
-                    samples, vod, pts, ..
+                    samples,
+                    vod,
+                    pts,
+                    cover,
+                    ..
                 }) if live => {
-                    add_audio(&samples, vod.as_deref(), pts, &mut order)?;
+                    add_audio(&samples, vod.as_deref(), pts, cover, &mut order)?;
                     let ready = order.release();
                     each(&|s| s.push(&ready));
                 }
@@ -504,7 +515,7 @@ fn encode<P: Platform>(
             continue;
         };
         match packet {
-            Ok(Packet::Video { frame, pts }) if !live => {
+            Ok(Packet::Video { frame, pts, .. }) if !live => {
                 if warm_pts.is_none() {
                     if let Err(e) = video.encode(&frame, pts, true) {
                         if platform.reconnect_live_video() && platform.recording_device_failed() {
@@ -516,7 +527,7 @@ fn encode<P: Platform>(
                 }
             }
             Ok(Packet::Audio { .. }) if !live => {}
-            Ok(Packet::Video { frame, pts }) => {
+            Ok(Packet::Video { frame, pts, cover }) => {
                 if let Some(warm) = warm_pts
                     && last_frame.is_none()
                 {
@@ -538,11 +549,16 @@ fn encode<P: Platform>(
                 // Between frames, never mid-submission: the session, frame
                 // rate and keyframe grid stay as they are.
                 retune.apply(video, spec.video.fps, &hub.applied_kbps);
-                let forced = hub.want_keyframe.swap(false, Ordering::SeqCst);
+                // The first frame of a cover starts afresh: nothing after it
+                // is decoded from the picture it hides.
+                let changed = cover != generation;
+                if changed {
+                    generation = cover;
+                    first = pts;
+                }
+                let forced = hub.want_keyframe.swap(false, Ordering::SeqCst) || changed;
                 if forced {
-                    // A new connection starts with this frame, and so
-                    // does the grid (below): its first interval is whole.
-                    each(&|sink| sink.keyframe_requested(pts));
+                    each(&|sink| sink.keyframe_requested(pts, cover));
                 }
                 let t = pts.as_nanos();
                 let due = next_keyframe.is_none_or(|at| t >= at - frame_ns / 2);
@@ -573,9 +589,13 @@ fn encode<P: Platform>(
                 keyframe_missed = keyframe && video.dropped() > dropped;
             }
             Ok(Packet::Audio {
-                samples, vod, pts, ..
+                samples,
+                vod,
+                pts,
+                cover,
+                ..
             }) => {
-                add_audio(&samples, vod.as_deref(), pts, &mut order)?;
+                add_audio(&samples, vod.as_deref(), pts, cover, &mut order)?;
             }
             // Only ISO files get skipped ticks; the program tap never does.
             Ok(Packet::Skipped { .. } | Packet::AudioGap { .. })
@@ -622,7 +642,20 @@ fn encode<P: Platform>(
                 );
                 resume_idr = false;
             }
+            // A provider can lose the requested sync frame or label an
+            // open GOP a keyframe. Keep it out of the new generation and
+            // ask again, without interrupting any other encoder subscriber.
+            let mut cover = if frame.pts < first { 0 } else { generation };
+            if cover != 0 && cover != synced {
+                if frame.keyframe && config.is_some() && flv::closed_idr(&frame.data) {
+                    synced = cover;
+                } else {
+                    cover = 0;
+                    hub.want_keyframe.store(true, Ordering::SeqCst);
+                }
+            }
             order.push(Media {
+                cover,
                 ts: frame.dts,
                 kind: Kind::Video {
                     keyframe: frame.keyframe,

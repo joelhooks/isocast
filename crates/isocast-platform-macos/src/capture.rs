@@ -15,21 +15,22 @@ use objc2_core_graphics::{
     CGColorSpace, CGDirectDisplayID, CGDisplayCopyAllDisplayModes, CGDisplayMode,
     kCGColorSpaceITUR_709, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
-    CVAttachmentMode, kCVImageBufferCGColorSpaceKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVAttachmentMode, CVPixelBuffer, kCVImageBufferCGColorSpaceKey,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput,
-    SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCScreenshotManager,
+    SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use crate::devices::{find_display, shareable_content};
@@ -46,14 +47,58 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// A running display capture. Dropping it stops the stream.
 pub struct DisplayCapture {
     stream: Retained<SCStream>,
-    // Kept alive for the stream, which holds them weakly.
-    _output: Retained<StreamOutput>,
-    _queue: DispatchRetained<DispatchQueue>,
+    // Keep the original target, output and sample queue for the entire capture.
+    snapshot: Snapshot,
+    queue: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: SCStream may be stopped from any thread; the handler objects are
-// only used by ScreenCaptureKit on its queue.
+// SAFETY: SCStream may be stopped from any thread.
 unsafe impl Send for DisplayCapture {}
+
+#[derive(Clone)]
+struct Snapshot {
+    filter: Retained<SCContentFilter>,
+    config: Retained<SCStreamConfiguration>,
+    output: Retained<StreamOutput>,
+}
+
+// SAFETY: The filter and configuration are immutable after setup. The
+// output serializes delivery from the stream and the screenshot callback.
+unsafe impl Send for Snapshot {}
+
+impl DisplayCapture {
+    pub(crate) fn refresh(&self) {
+        let snapshot = self.snapshot.clone();
+        self.queue.exec_async(move || snapshot.request());
+    }
+}
+
+impl Snapshot {
+    fn request(self) {
+        // Use the very same filter: a new search by window title could
+        // capture a different window. The one-shot API returns an image
+        // without the SCStreamFrameInfoStatus attachment of a stream.
+        let handler = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+            if !error.is_null() {
+                return; // Keep waiting for the stream; never redate the saved frame.
+            }
+            if let Some(sample) = unsafe { sample.as_ref() }
+                && unsafe { sample.is_valid() }
+                && let Some(buffer) = unsafe { sample.image_buffer() }
+                && let Some(at) = capture_time(sample)
+            {
+                let _ = self.output.deliver(&buffer, at);
+            }
+        });
+        unsafe {
+            SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+                &self.filter,
+                &self.config,
+                Some(&handler),
+            )
+        };
+    }
+}
 
 impl Drop for DisplayCapture {
     fn drop(&mut self) {
@@ -190,8 +235,12 @@ pub fn capture_screen(
     Ok((
         DisplayCapture {
             stream,
-            _output: output,
-            _queue: queue,
+            snapshot: Snapshot {
+                filter,
+                config,
+                output,
+            },
+            queue,
         },
         CaptureFormat { width, height, fps },
     ))
@@ -298,7 +347,13 @@ pub(crate) fn native_size(display: CGDirectDisplayID) -> Option<(u32, u32)> {
 
 pub struct OutputIvars {
     sink: VideoSink<PixelBuffer>,
-    frames: Mutex<Option<crate::FramePool>>,
+    frames: Mutex<Pictures>,
+}
+
+#[derive(Default)]
+struct Pictures {
+    pool: Option<crate::FramePool>,
+    latest: Option<Time>,
 }
 
 define_class!(
@@ -321,17 +376,9 @@ define_class!(
         ) {
             if kind == SCStreamOutputType::Screen
                 && let Some((frame, at)) = complete_frame(sample)
+                && let Err(error) = self.deliver(&frame, at)
             {
-                match crate::FramePool::copy(&mut self.ivars().frames.lock().unwrap(), &frame) {
-                    Ok(Some(frame)) => {
-                        tag_screen_frame(&frame);
-                        (self.ivars().sink.frame)(frame, at);
-                    }
-                    Ok(None) => {} // Counted and warned by the pool ledger.
-                    Err(error) => {
-                        (self.ivars().sink.stopped)(format!("capture frame isolation: {error:#}"))
-                    }
-                }
+                (self.ivars().sink.stopped)(format!("capture frame isolation: {error:#}"))
             }
         }
     }
@@ -401,13 +448,36 @@ fn tag_screen_frame(frame: &PixelBuffer) {
 }
 
 impl StreamOutput {
+    /// Never let a delayed one-shot completion replace a newer stream
+    /// picture, or a pending stream callback undo the one-shot refresh.
+    fn deliver(&self, buffer: &CVPixelBuffer, at: Time) -> Result<()> {
+        let mut frames = self.ivars().frames.lock().unwrap();
+        if frames.latest.is_some_and(|latest| at <= latest) {
+            return Ok(());
+        }
+        if let Some(frame) = crate::FramePool::copy(&mut frames.pool, buffer)? {
+            tag_screen_frame(&frame);
+            (self.ivars().sink.frame)(frame, at);
+            frames.latest = Some(at);
+        }
+        Ok(())
+    }
+
     fn new(sink: VideoSink<PixelBuffer>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             sink,
-            frames: Mutex::new(None),
+            frames: Mutex::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
+}
+
+fn capture_time(sample: &CMSampleBuffer) -> Option<Time> {
+    let pts = unsafe { sample.presentation_time_stamp() };
+    (pts.timescale > 0
+        && pts.flags.contains(CMTimeFlags::Valid)
+        && !pts.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask))
+    .then(|| from_cm_time(pts))
 }
 
 /// The image and capture time of a sample buffer that holds a new frame.
@@ -430,7 +500,7 @@ fn complete_frame(
         return None;
     }
     let image = unsafe { sample.image_buffer() }?;
-    let at = from_cm_time(unsafe { sample.presentation_time_stamp() });
+    let at = capture_time(sample)?;
     Some((image, at))
 }
 
@@ -441,6 +511,23 @@ mod tests {
     use objc2_core_foundation::CFString;
     use objc2_core_graphics::CGColorSpace;
     use objc2_core_video::{kCVImageBufferCGColorSpaceKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4};
+
+    #[test]
+    fn screen_refresh_and_stream_cannot_overwrite_newer_pixels() {
+        let mut pool = crate::FramePool::ycbcr(16, 16).unwrap();
+        let sample = pool.take().unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let output = StreamOutput::new(VideoSink {
+            frame: Box::new(move |_, at| tx.send(at.as_nanos()).unwrap()),
+            stopped: Box::new(|reason| panic!("{reason}")),
+        });
+        // A pending stream sample arrives after a newer snapshot. On the
+        // next cut the stream wins, followed by a late snapshot and a tie.
+        for at in [10, 30, 20, 50, 40, 50, 60] {
+            output.deliver(&sample.0, Time::from_nanos(at)).unwrap();
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [10, 30, 50, 60]);
+    }
 
     #[test]
     fn missing_screen_tags_are_filled_on_the_copy_and_propagate() {

@@ -410,8 +410,8 @@ impl Daemon {
             .collect();
         if starting.is_empty() {
             return Err(wrong(format!(
-                "already streaming {}to {}; stop it first (`isocast stream stop{}`, or MCP's \
-                 stop_stream)",
+                "already streaming {}to {}; stop it first (`isocast stream stop{}`, or call \
+                 `stream_stop`)",
                 canvas_words(canvas),
                 active.join(", "),
                 canvas_flag(canvas),
@@ -492,6 +492,7 @@ impl Daemon {
                 "{whose} stopped ({reason}), so it can't stream; {recovery}"
             )));
         }
+        let show = state.cue_show();
         let mut started = Vec::new();
         for (destination, key) in starting.into_iter().zip(keys) {
             let id = destination.id.clone();
@@ -525,9 +526,11 @@ impl Daemon {
                         }
                         StreamState::Reconnecting => {
                             daemon.mark_reconnecting_live_stream(&attributed, generation);
+                            daemon.show_log.record_stream(generation, &stream);
                         }
                         StreamState::Offline | StreamState::Failed => {
                             daemon.clear_live_stream(&attributed, generation);
+                            daemon.show_log.record_stream(generation, &stream);
                         }
                         StreamState::Connecting => {}
                     }
@@ -568,7 +571,18 @@ impl Daemon {
                 Some(peer_active),
             );
             let output = match made {
-                Ok(stream) => Output::Running(stream),
+                Ok(stream) => {
+                    let daemon = Arc::downgrade(self);
+                    let clock_id = slot_id.clone();
+                    stream.on_media_base(Box::new(move |base| {
+                        if let Some(daemon) = daemon.upgrade() {
+                            daemon
+                                .show_log
+                                .record_stream_media_base(&clock_id, generation, base);
+                        }
+                    }));
+                    Output::Running(stream)
+                }
                 Err(err) => {
                     // One destination's encoder failing doesn't stop the
                     // others.
@@ -588,6 +602,10 @@ impl Daemon {
             // cancel it.
             state.streams.push((slot_id.clone(), output));
             started.push(slot_id);
+        }
+        if !started.is_empty() {
+            state.output_run = show;
+            *state.stream_starts.entry(canvas).or_default() += 1;
         }
         // The main canvas's first, each canvas's main destination first, as
         // the setups list them.
@@ -729,7 +747,11 @@ impl Daemon {
                         .unwrap_or_else(|| "the stream failed to start".into());
                     failed_ids.push(status.id.clone());
                     notes.push(format!("{what} failed: {why}"));
-                    warnings.push(format!("{what} failed to start: {why}"));
+                    // Only the immediate caller gets transport details. A
+                    // warning is broadcast and can live in a saved show.
+                    warnings.push(format!(
+                        "the stream to {slot_id} failed to start: stream_failed"
+                    ));
                 } else if status.state == StreamState::Reconnecting {
                     let why = status
                         .last_error
@@ -770,7 +792,11 @@ impl Daemon {
             let silent = engine.silent_sources();
             (destinations, on_air, state.setup.clone(), silent)
         };
-        notes.extend(on_air_notes);
+        if self.cover.on() {
+            notes.push("the program is covered, so viewers don't see the scene yet".into());
+        } else {
+            notes.extend(on_air_notes);
+        }
         if let Some(setup) = &setup {
             notes.extend(crate::agent::stream_readiness_notes(
                 setup,
@@ -939,6 +965,7 @@ impl Daemon {
         let canvas = params.canvas;
         let mut stopping = Vec::new();
         let mut state = self.state.lock();
+        self.claim_cue(&state)?;
         // This canvas's streams, by destination id; the other canvas's are
         // left alone.
         let mine = |key: &str| {
@@ -1042,14 +1069,23 @@ impl Daemon {
             }
         }
         state.streams = kept;
-        let stopped_gens: Vec<(String, Option<u64>)> = {
-            let tracker = self.live_streams.lock();
-            stopping
-                .iter()
-                .map(|(slot, _)| (slot.clone(), tracker.current_generation(slot)))
-                .collect()
-        };
+        let stopped_gens: Vec<(String, Option<u64>)> = stopping
+            .iter()
+            .map(|(slot, stream)| {
+                let generation = self.live_streams.lock().current_generation(slot);
+                // Once state is released, show_get can only sample the
+                // replacement. Preserve this run's progress until Stop returns.
+                if let Some(generation) = generation
+                    && stream.has_been_live()
+                {
+                    self.show_log
+                        .record_stream_stopping(slot, generation, &stream.status());
+                }
+                (slot.clone(), generation)
+            })
+            .collect();
         drop(state);
+        self.mic_watch_sync();
         {
             let by = crate::callers::by();
             let mut stream_by = self.stream_by.lock();
@@ -2064,7 +2100,7 @@ impl LiveStreamsTracker {
         generation
     }
 
-    fn current_generation(&self, slot: &str) -> Option<u64> {
+    pub(crate) fn current_generation(&self, slot: &str) -> Option<u64> {
         self.current_gen.get(slot).copied()
     }
 
@@ -2298,10 +2334,13 @@ impl Daemon {
         if self.emergency.load(Ordering::SeqCst) {
             return;
         }
-        let _ =
-            self.live_streams
-                .lock()
-                .record_live(slot, generation, status, &live_streams_path());
+        let mut tracker = self.live_streams.lock();
+        // Order Live with registration so a superseded sender cannot
+        // reopen a show even after its replacement has already finished.
+        if !tracker.is_stale(slot, generation) {
+            self.show_log.record_stream(generation, status);
+            tracker.record_live(slot, generation, status, &live_streams_path());
+        }
     }
 
     pub(crate) fn mark_reconnecting_live_stream(&self, slot: &str, generation: u64) {

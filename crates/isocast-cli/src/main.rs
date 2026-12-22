@@ -26,6 +26,8 @@ use isocast_protocol::{CanvasId, QUICK_SOURCES, Setup, Transition};
 use crate::client::Client;
 
 mod client;
+mod cover;
+mod cue;
 mod data;
 mod debug;
 mod engines;
@@ -43,6 +45,7 @@ mod replay;
 mod roots;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod shared_frames;
+mod show;
 mod template;
 mod virtual_camera;
 mod websocket;
@@ -120,6 +123,8 @@ enum MachineCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List shows, inspect a post-stream summary, or print YouTube chapters.
+    Show(show::ShowArgs),
     /// List setup versions, compare them, save a checkpoint or restore one.
     History(history::HistoryArgs),
     /// Undo the last change in this collection, or N changes.
@@ -185,6 +190,13 @@ enum Command {
     Hotkeys {
         #[command(subcommand)]
         command: hotkeys::HotkeysCommand,
+    },
+    /// Cues: the engine runs a queued action by itself when an on-screen
+    /// countdown ends, after a while or at a time, so a run of show needs
+    /// nobody connected.
+    Cue {
+        #[command(subcommand)]
+        command: cue::CueCommand,
     },
     /// List recording codecs and the containers each supports.
     Encoders {
@@ -345,9 +357,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Mark this moment in the background recording, with a label.
+    /// Mark this moment (or --back seconds earlier) in the running recording or stream.
     Marker {
+        #[arg(default_value = "")]
         label: String,
+        /// Shift the marker this many seconds earlier. If the take has closed, mark the start of the current one.
+        #[arg(long = "back", alias = "back-seconds", value_name = "SECONDS")]
+        back_seconds: Option<f64>,
         #[arg(long)]
         json: bool,
     },
@@ -708,6 +724,13 @@ enum Command {
     Screen {
         #[command(subcommand)]
         command: ScreenCommand,
+    },
+    /// Hide everything viewers see at once and mute the microphones, and
+    /// put it all back: a panic button for every stream, recording and
+    /// canvas.
+    Cover {
+        #[command(subcommand)]
+        command: cover::Command,
     },
     /// The replay buffer: keep the last seconds of the program in memory,
     /// and save them to a file on demand.
@@ -1559,6 +1582,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     isocast_client::Engine::select(target)?;
     match cli.command {
+        Command::Show(args) => show::run(args),
         Command::History(args) => history::run(args),
         Command::Undo {
             steps,
@@ -1765,6 +1789,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Data { command } => data::run(command),
         Command::Project { command } => project::run(command),
         Command::Hotkeys { command } => hotkeys::run(command),
+        Command::Cue { command } => cue::run(command),
         Command::GpuAdapter { json } => {
             let luid: Option<(u32, i32)> = Client::connect_or_launch()?.call(Method::GpuAdapter)?;
             if json {
@@ -1995,7 +2020,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             json,
         ),
         Command::Split { json } => split(json),
-        Command::Marker { label, json } => marker(label, json),
+        Command::Marker {
+            label,
+            back_seconds,
+            json,
+        } => marker(label, back_seconds, json),
         Command::Refresh { source, json } => refresh(source, json),
         Command::Scene {
             scene,
@@ -2127,6 +2156,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Engine { command, json } => engine(command, json),
         Command::Vcam { command } => virtual_camera::run(command),
         Command::Projector { command } => projector::run(command),
+        Command::Cover { command } => cover::run(command),
         Command::Replay { command } => replay::run(command),
         Command::Websocket { command } => websocket::run(command),
         Command::Roots { command } => roots::run(command),
@@ -3123,9 +3153,12 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             daemon: None,
             vertical_replay: None,
             canvases: Vec::new(),
+            audio_alerts: Vec::new(),
+            cues: None,
             vertical_scene: None,
             vertical_preview: None,
             vertical_streams: Vec::new(),
+            cover: None,
         },
     };
     if json {
@@ -3134,6 +3167,14 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
     }
     if let Some(warning) = &status.load_warning {
         eprintln!("warning: {}", warning.message);
+    }
+    for alert in &status.audio_alerts {
+        eprintln!(
+            "audio alert: {} on {} (since {})",
+            alert.kind.as_str(),
+            alert.source,
+            alert.since
+        );
     }
     if let Some(route) = &status.windows_gpu {
         print_windows_gpu_route(route);
@@ -3231,6 +3272,12 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
     }
     if let Some(preview) = &status.preview {
         println!("Preview: {preview}");
+    }
+    if let Some(cues) = &status.cues {
+        print_cues(cues);
+    }
+    if let Some(cover) = status.cover.as_ref().filter(|cover| cover.on) {
+        cover::print(cover);
     }
     if let Some(scene) = &status.scene {
         println!("Scene on air: {scene}");
@@ -3376,18 +3423,33 @@ fn refresh(source: String, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn marker(label: String, json: bool) -> Result<ExitCode> {
+fn marker(label: String, back_seconds: Option<f64>, json: bool) -> Result<ExitCode> {
     let Some(mut client) = Client::connect()? else {
-        bail!("markers need a recording in progress, and isocastd isn't running");
+        bail!("markers need a recording or stream in progress, and isocastd isn't running");
     };
-    let marked: Marked = client.call(Method::Marker { label })?;
+    let marked: Marked = client.call(Method::Marker {
+        label,
+        back_seconds,
+    })?;
     if json {
         println!("{}", serde_json::to_string_pretty(&marked)?);
     } else {
-        println!(
-            "Marked {:?} at {:.2} s in take {}",
-            marked.label, marked.time_seconds, marked.take
-        );
+        let label = if marked.label.is_empty() {
+            String::new()
+        } else {
+            format!(" {:?}", marked.label)
+        };
+        if let Some(take) = marked.take {
+            println!(
+                "Marked{label} at {:.2} s in take {take}",
+                marked.time_seconds
+            );
+        } else {
+            println!("Marked{label} at {:.2} s", marked.time_seconds);
+        }
+        if let Some(note) = marked.note {
+            println!("{note}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -4203,6 +4265,20 @@ fn plan(file: Option<&Path>, patch: Option<&str>, json: bool) -> Result<ExitCode
     Ok(code)
 }
 
+fn print_cues(cues: &isocast_protocol::cues::CuesStatus) {
+    let held = if cues.held { " (held)" } else { "" };
+    println!("Cues: {} waiting{held}", cues.waiting);
+    if let Some(next) = &cues.next {
+        println!("  {}", next.words);
+        if let Some(problem) = &next.problem {
+            println!("  Would be skipped: {problem}");
+        }
+    }
+    for words in &cues.following {
+        println!("  {words}");
+    }
+}
+
 fn overview(json: bool) -> Result<ExitCode> {
     let ov: Overview = Client::connect_or_launch()?.call(Method::Overview)?;
     if json {
@@ -4216,6 +4292,12 @@ fn overview(json: bool) -> Result<ExitCode> {
         if ov.engine_running { "running" } else { "idle" },
         ov.scene.as_deref().unwrap_or("none")
     );
+    if let Some(cover) = &ov.cover {
+        cover::print(cover);
+    }
+    if let Some(cues) = &ov.cues {
+        print_cues(cues);
+    }
     if let Some(canvas) = &ov.canvas {
         println!(
             "Canvas: {}x{} @ {} fps",
@@ -4375,6 +4457,9 @@ fn apply(
         return Ok(ExitCode::SUCCESS);
     }
     print_differences(&applied.changes);
+    for p in &applied.problems {
+        println!("warning: {} {}", p.what, p.fix);
+    }
     for note in &applied.notes {
         println!("note: {note}");
     }
@@ -4954,7 +5039,12 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                     take,
                     time_seconds,
                     ..
-                } => println!("marker {label:?} at {time_seconds:.2} s in take {take}"),
+                } => match take {
+                    Some(take) => {
+                        println!("marker {label:?} at {time_seconds:.2} s in take {take}")
+                    }
+                    None => println!("marker {label:?} at {time_seconds:.2} s"),
+                },
                 Event::Stopped { report, error, .. } => match (report, error) {
                     (Some(report), _) => println!(
                         "recording stopped after {:.2} s; manifest {}",
@@ -5100,6 +5190,7 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                 }
                 Event::GovernorChanged { governor } => println!("{}", governor.reason),
                 Event::RemoteHeartbeat => {}
+                Event::CoverChanged { cover } => cover::print(&cover),
                 Event::RemoteClientConnected { peer } => println!(
                     "remote client connected: {} ({})",
                     peer.name, peer.client_id
@@ -5115,6 +5206,17 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                     println!("remote client revoked: {client_id}")
                 }
                 Event::RemoteDisabled => println!("remote control disabled"),
+                Event::AudioAlert {
+                    kind,
+                    source,
+                    state,
+                    since,
+                } => println!(
+                    "audio alert {}: {} on {} (since {since})",
+                    state.as_str(),
+                    kind.as_str(),
+                    source
+                ),
                 Event::Refused {
                     method,
                     message,
@@ -5123,6 +5225,9 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                     "refused {method}{}: {message}",
                     by.map(|by| format!(" from {by}")).unwrap_or_default()
                 ),
+                event @ (Event::CueFired { .. }
+                | Event::CueSkipped { .. }
+                | Event::CuesChanged { .. }) => cue::print_event(&event),
             }
         }
         // Events end only when isocastd hangs up; a watcher must not mistake

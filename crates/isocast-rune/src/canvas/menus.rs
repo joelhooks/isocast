@@ -187,7 +187,8 @@ pub(super) fn header(
     let slot = m.slot;
     let c = &m.setup.canvas;
     let format = format!("{}×{}", c.width, c.height);
-    let name = m.name();
+    let covered = crate::cover::on(s).is_some() && (m.role != Role::Editor || !s.session.studio);
+    let name = if covered { "Covered" } else { m.name() };
     let zoom = slot.zoom * scale_factor;
     let label = s.session.canvas_label(m.canvas);
     let prefix = if m.canvas.is_main() {

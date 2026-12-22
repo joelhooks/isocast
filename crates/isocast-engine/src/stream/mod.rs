@@ -25,7 +25,7 @@ pub mod speed;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ use parking_lot::{Condvar, Mutex};
 
 pub use isocast_protocol::stream::{StreamSettings, StreamState, StreamStatus};
 
+use crate::cover::CoverOutput;
 use crate::record::{Engine, SessionControl};
 use crate::{AudioEncoder, LiveAudioSpec, LiveVideoSpec, Platform, SAMPLE_RATE, Time};
 use encoder::{EncoderSpec, Sink, Subscription};
@@ -304,11 +305,63 @@ impl Vod {
 
 /// One per connection, so reconnects repeat both sequence headers.
 struct AudioPublisher {
+    last: Option<(u64, Time)>,
     vod: Vod,
     sent_config: bool,
 }
 
 impl AudioPublisher {
+    /// Check each write independently: the gate can close during either
+    /// header, or between the live and archive payloads.
+    fn send_current(
+        &mut self,
+        media: &Media,
+        output: &CoverOutput,
+        mut send: impl FnMut(Time, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        let configured = self.sent_config;
+        let previous_vod = self.vod;
+        let mut stale = false;
+        let mut last = self.last;
+        let mut write = |at, body: &[u8]| -> Result<()> {
+            let Some(_write) = output.begin(media.cover) else {
+                stale = true;
+                return Ok(());
+            };
+            send(at, body)?;
+            last = Some((media.cover, at));
+            Ok(())
+        };
+        // AAC decoders overlap the previous packet into the next one,
+        // even across a timestamp gap. Finish that window at its original
+        // time, before skipping to the first wholly protected packet.
+        let mut padding = 0;
+        if configured
+            && let Some((generation, at)) = self.last
+            && generation != media.cover
+            && media.ts.ticks_since(at, SAMPLE_RATE) >= 2 * AAC_FRAME
+        {
+            // AAC-LC stereo: one common-window channel pair with zero
+            // scale-factor bands in each channel, followed by ID_END.
+            const SILENCE: &[u8] = &[0x21, 0x10, 0, 0, 0, 0x1c];
+            let next = at.add_ticks(AAC_FRAME as u64, SAMPLE_RATE);
+            write(next, &flv::aac_frame(SILENCE, CHANNELS))?;
+            padding += SILENCE.len() as u64;
+            if self.vod.sends() {
+                write(next, &flv::vod_aac(false, SILENCE))?;
+                padding += SILENCE.len() as u64;
+            }
+        }
+        let bytes = self.send(media, |body| write(media.ts, body))?;
+        self.last = last;
+        if stale {
+            self.sent_config = configured;
+            self.vod = previous_vod;
+            return Ok(0);
+        }
+        Ok(bytes + padding)
+    }
+
     fn send(&mut self, media: &Media, mut send: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
         if self.vod.sends() && media.vod.is_none() {
             self.vod = Vod::EncodeFailed;
@@ -333,6 +386,8 @@ impl AudioPublisher {
 /// Called on the stream's threads whenever its state or warnings change.
 pub type OnChange = Box<dyn Fn(&StreamStatus) + Send + Sync>;
 
+/// Called once per RTMP connection when the first media packet locks timestamp 0.
+pub type OnMediaBase = Box<dyn Fn(Time) + Send + Sync>;
 /// Checked when a destination's first connection hits a network error: returns
 /// true if another destination is currently live or connecting, so this one
 /// should retry instead of failing immediately.
@@ -365,7 +420,7 @@ struct Shared {
     /// Why encoding ended, once it has.
     ended: Mutex<Option<Ended>>,
     /// The live connection's socket, for a stop to cut it.
-    socket: Mutex<Option<std::net::TcpStream>>,
+    socket: Mutex<Option<Arc<std::net::TcpStream>>>,
     /// Scheduled next reconnect attempt (monotonic deadline and local RFC 3339
     /// timestamp) while waiting in `Reconnecting`.
     next_retry: Mutex<Option<(Instant, String)>>,
@@ -377,6 +432,10 @@ struct Shared {
     status: Mutex<StreamStatus>,
     started: Instant,
     on_change: OnChange,
+    /// Monotonic host time (nanoseconds) of RTMP timestamp 0 on the latest
+    /// connection, or `i64::MIN` before any media has been sent.
+    media_base_ns: AtomicI64,
+    on_media_base: Mutex<Option<OnMediaBase>>,
 }
 
 impl Shared {
@@ -594,6 +653,18 @@ impl Stream {
     pub fn fail(&self, message: String) {
         self.shared.fail(message);
     }
+
+    /// Observe the exact monotonic host time of RTMP timestamp 0 on each
+    /// connection (called immediately too if the first media packet was
+    /// already sent).
+    pub fn on_media_base(&self, cb: OnMediaBase) {
+        let mut slot = self.shared.on_media_base.lock();
+        let already = self.shared.media_base_ns.load(Ordering::Acquire);
+        if already != i64::MIN {
+            cb(Time::from_nanos(already));
+        }
+        *slot = Some(cb);
+    }
     /// Its state and counters now.
     pub fn status(&self) -> StreamStatus {
         let mut status = self.shared.status.lock().clone();
@@ -714,7 +785,7 @@ pub fn start_canvas_with_peers<P: Platform>(
         vod_reserved: settings.service == StreamService::Twitch && engine.setup().wants_vod_audio(),
         audio_kbps: settings.audio_bitrate_kbps,
         stop: AtomicBool::new(false),
-        queue: Mutex::new(SendQueue::default()),
+        queue: Mutex::new(SendQueue::covered_by(engine.control().cover().clone())),
         queued: Condvar::new(),
         subscription: Mutex::new(None),
         tap_audio_dropped: AtomicU64::new(0),
@@ -729,6 +800,8 @@ pub fn start_canvas_with_peers<P: Platform>(
         status: Mutex::new(status.clone()),
         started: Instant::now(),
         on_change,
+        media_base_ns: AtomicI64::new(i64::MIN),
+        on_media_base: Mutex::new(None),
     });
     let subscription = engine.canvas_encoders(canvas)?.subscribe_canvas(
         engine,
@@ -790,8 +863,8 @@ impl Sink for Shared {
         self.queue.lock().dropped(frames);
     }
 
-    fn keyframe_requested(&self, at: Time) {
-        self.queue.lock().start_at(at);
+    fn keyframe_requested(&self, at: Time, cover: u64) {
+        self.queue.lock().start_at(at, cover);
     }
 
     fn push(&self, ready: &[Media]) {
@@ -824,6 +897,10 @@ struct AudioTrack<E> {
     start: Option<Time>,
     fed: i64,
     frames: i64,
+    /// First safe PCM sample. AAC-LC's overlapping analysis windows
+    /// can reach a frame back across the cut, even after encoder delay.
+    cover: u64,
+    first_sample: i64,
 }
 
 impl<E: AudioEncoder> AudioTrack<E> {
@@ -834,6 +911,8 @@ impl<E: AudioEncoder> AudioTrack<E> {
             start: None,
             fed: 0,
             frames: 0,
+            cover: 0,
+            first_sample: 0,
         }
     }
 
@@ -862,9 +941,14 @@ impl<E: AudioEncoder> AudioTrack<E> {
         mut samples: &[f32],
         mut vod: Option<&[f32]>,
         pts: Time,
+        cover: u64,
         create: impl FnOnce() -> Result<E>,
         order: &mut Interleaver,
     ) -> Result<()> {
+        if self.cover != cover {
+            self.cover = cover;
+            self.first_sample = self.fed + AAC_FRAME;
+        }
         if vod.is_none() {
             self.vod = None;
         } else if self.vod.is_none() {
@@ -927,6 +1011,11 @@ impl<E: AudioEncoder> AudioTrack<E> {
             let ts =
                 Time::from_nanos(start.as_nanos() + first * 1_000_000_000 / i64::from(SAMPLE_RATE));
             order.push(Media {
+                cover: if first < self.first_sample {
+                    0
+                } else {
+                    self.cover
+                },
                 ts,
                 kind: Kind::Audio,
                 data: frame,
@@ -1061,10 +1150,33 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
                 shared.queue.lock().restart();
                 shared.request_keyframe();
                 let connected = Instant::now();
-                *shared.socket.lock() = connection.socket().ok();
+                let cut = connection.socket().ok().map(Arc::new);
+                *shared.socket.lock() = cut.clone();
                 attempts = 0;
                 refusals = 0;
-                let result = publish(&mut connection, shared, spec);
+                // The cancellation handle belongs to this connection only.
+                // Never take the queue, socket or stream locks in the hook.
+                let output = shared.control.cover().output(
+                    "the RTMP sender",
+                    Some(Box::new(move || {
+                        if let Some(socket) = &cut {
+                            let _ = socket.shutdown(std::net::Shutdown::Both);
+                        }
+                    })),
+                );
+                let result = publish(&mut connection, shared, spec, &output);
+                if output.cancelled() {
+                    // A partial RTMP message cannot be abandoned in-band.
+                    // Replace this connection immediately, even if automatic
+                    // network retries are off; other destinations stay live.
+                    *shared.socket.lock() = None;
+                    shared.queue.lock().disconnect();
+                    shared.set_state(
+                        StreamState::Reconnecting,
+                        Some("Cover interrupted a stalled write".into()),
+                    );
+                    continue;
+                }
                 if connected.elapsed() >= STABLE {
                     short_lived = 0;
                     was_stable = true;
@@ -1200,11 +1312,17 @@ fn program_ended(shared: &Shared) -> bool {
 
 /// Send the queue over `connection` until the stream stops (`Ok`) or the
 /// connection fails.
-fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec) -> Result<()> {
+fn publish(
+    connection: &mut rtmp::Connection,
+    shared: &Shared,
+    spec: &StreamSpec,
+    output: &CoverOutput,
+) -> Result<()> {
     let settings = &spec.settings;
     let mut audio = AudioPublisher {
         vod: Vod::connection(shared.vod_reserved, connection.multitrack),
         sent_config: false,
+        last: None,
     };
     let mut requested = shared.control.vod_requested.load(Ordering::Acquire);
     shared.update_vod(audio.vod, requested);
@@ -1231,6 +1349,9 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
     };
     let mut counted = connection.bytes_sent;
     loop {
+        if output.cancelled() {
+            return Ok(());
+        }
         let media = {
             let mut queue = shared.queue.lock();
             loop {
@@ -1250,11 +1371,23 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
             }
         };
         if let Some(media) = media {
+            let first = base.is_none();
             let base = *base.get_or_insert(media.ts);
-            let ms = (media.ts.as_nanos() - base.as_nanos()).max(0) + 500_000;
-            let timestamp = (ms / 1_000_000) as u32;
+            if first {
+                shared
+                    .media_base_ns
+                    .store(base.as_nanos(), Ordering::Release);
+                if let Some(cb) = shared.on_media_base.lock().as_ref() {
+                    cb(base);
+                }
+            }
+            let timestamp = |ts: Time| {
+                let ms = (ts.as_nanos() - base.as_nanos()).max(0) + 500_000;
+                (ms / 1_000_000) as u32
+            };
             match media.kind {
                 Kind::Video { keyframe } => {
+                    let timestamp = timestamp(media.ts);
                     // This frame has left the queue, but a failed header
                     // or payload write means it never made it on air.
                     let lost = |_: &anyhow::Error| {
@@ -1268,6 +1401,9 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
                             .as_ref()
                             .is_none_or(|old| !Arc::ptr_eq(old, config))
                     {
+                        let Some(_write) = output.begin(media.cover) else {
+                            continue;
+                        };
                         connection
                             .send_video(timestamp, &flv::avc_sequence_header(config))
                             .inspect_err(lost)?;
@@ -1275,16 +1411,21 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
                     }
                     // Nothing decodes before the configuration.
                     if sent_config.is_some() {
-                        connection
-                            .send_video(timestamp, &flv::avc_frame(keyframe, 0, &media.data))
-                            .inspect_err(lost)?;
+                        let body = flv::avc_frame(keyframe, 0, &media.data);
+                        let Some(write) = output.begin(media.cover) else {
+                            continue;
+                        };
+                        connection.send_video(timestamp, &body).inspect_err(lost)?;
+                        write.shown();
                         rate.video += media.data.len() as u64;
                         shared.frames_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Kind::Audio => {
                     let before = audio.vod;
-                    let sent = audio.send(&media, |body| connection.send_audio(timestamp, body));
+                    let sent = audio.send_current(&media, output, |at, body| {
+                        connection.send_audio(timestamp(at), body)
+                    });
                     if before != audio.vod && !shared.stopping() {
                         shared.update_vod(audio.vod, requested);
                     }
@@ -1392,12 +1533,65 @@ mod tests {
 
     fn media(ms: i64, kind: Kind) -> Media {
         Media {
+            cover: 0,
             ts: Time::from_nanos(ms * 1_000_000),
             kind,
             data: Vec::new(),
             vod: None,
             config: None,
         }
+    }
+
+    #[test]
+    fn cover_during_the_audio_header_cancels_both_payloads() {
+        let gate = Arc::new(crate::cover::Cover::default());
+        let output = gate.output("test stream", None);
+        let mut publisher = AudioPublisher {
+            vod: Vod::connection(true, Some(true)),
+            sent_config: false,
+            last: None,
+        };
+        let mut packet = media(10, Kind::Audio);
+        packet.data = vec![1];
+        packet.vod = Some(Arc::from([2]));
+        let mut writes = 0;
+        let sent = publisher
+            .send_current(&packet, &output, |_, _| {
+                writes += 1;
+                gate.on(packet.ts, true);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((writes, sent), (1, 0));
+        assert!(!publisher.sent_config);
+        packet.cover = gate.times();
+        publisher
+            .send_current(&packet, &output, |_, _| {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(writes, 5);
+        // The next cut leaves several AAC packets unsent. Both tracks
+        // drain the decoder's overlap exactly one frame after the old mix.
+        gate.off(packet.ts);
+        gate.on(packet.ts, true);
+        let previous = packet.ts;
+        packet.ts = previous.add_ticks(5 * AAC_FRAME as u64, SAMPLE_RATE);
+        packet.cover = gate.times();
+        let mut payloads = Vec::new();
+        publisher
+            .send_current(&packet, &output, |at, body| {
+                payloads.push((at.ticks_since(previous, SAMPLE_RATE), body.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[0].0, AAC_FRAME);
+        assert_eq!(payloads[1].0, AAC_FRAME);
+        assert_eq!(payloads[0].1[2..], payloads[1].1[7..]);
+        assert_eq!(payloads[2], (5 * AAC_FRAME, flv::aac_frame(&[1], CHANNELS)));
+        assert_eq!(payloads[3], (5 * AAC_FRAME, flv::vod_aac(false, &[2])));
     }
 
     #[test]
@@ -1409,6 +1603,7 @@ mod tests {
             let mut audio = AudioPublisher {
                 vod: Vod::connection(reserved, Some(true)),
                 sent_config: false,
+                last: None,
             };
             let mut sent = Vec::new();
             for _ in 0..2 {
@@ -1457,6 +1652,7 @@ mod tests {
             let mut audio = AudioPublisher {
                 vod: Vod::connection(true, support),
                 sent_config: false,
+                last: None,
             };
             let mut sent = Vec::new();
             audio
@@ -1480,6 +1676,7 @@ mod tests {
         let mut audio = AudioPublisher {
             vod: Vod::Sending,
             sent_config: false,
+            last: None,
         };
         assert!(
             audio
@@ -1520,6 +1717,7 @@ mod tests {
                 &[1.; 2 * 6000],
                 None,
                 epoch,
+                0,
                 || panic!("unused encoder"),
                 &mut order,
             )
@@ -1530,6 +1728,7 @@ mod tests {
                     &vec![value as f32; 2 * count],
                     Some(&vec![(value + 1) as f32; 2 * count]),
                     epoch.add_ticks(at, SAMPLE_RATE),
+                    1,
                     || Ok(Pcm::default()),
                     &mut order,
                 )
@@ -1537,6 +1736,8 @@ mod tests {
         }
         assert_eq!(order.audio.len(), 11);
         for (i, packet) in order.audio.iter().enumerate() {
+            // Include priming and the last AAC window overlapping the old mix.
+            assert_eq!(packet.cover, u64::from(i * 1024 >= 6000 + 128 + 1024));
             assert_eq!(
                 packet.ts.ticks_since(epoch, SAMPLE_RATE),
                 i as i64 * 1024 - 128

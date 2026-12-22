@@ -13,8 +13,10 @@ use crate::LinuxPlatform;
 
 const MAX_POOL_FRAMES: usize = 32;
 
+/// The second field marks an estimated capture time on this delivery,
+/// independent of any later reuse of the same storage by the pool.
 #[derive(Clone)]
-pub struct Frame(Arc<Storage>);
+pub struct Frame(Arc<Storage>, bool);
 
 struct Storage {
     width: u32,
@@ -67,6 +69,14 @@ impl EncoderInput {
 }
 
 impl Frame {
+    pub(crate) fn mark_estimated_time(&mut self) {
+        self.1 = true;
+    }
+
+    pub(crate) fn has_estimated_time(&self) -> bool {
+        self.1
+    }
+
     pub fn width(&self) -> u32 {
         self.0.width
     }
@@ -285,7 +295,7 @@ impl isocast_engine::FramePool for FramePool {
         }
         storage.rendered = false;
         draw(&mut storage.pixels, storage.width as usize * 4);
-        Ok(Some(Frame(buffer.clone())))
+        Ok(Some(Frame(buffer.clone(), false)))
     }
 
     fn take(&mut self) -> Result<Option<Frame>> {
@@ -295,7 +305,7 @@ impl isocast_engine::FramePool for FramePool {
         let storage = Arc::get_mut(buffer).context("Linux frame pool: buffer is still shared")?;
         storage.pixels = Vec::new();
         storage.rendered = true;
-        Ok(Some(Frame(buffer.clone())))
+        Ok(Some(Frame(buffer.clone(), false)))
     }
 }
 

@@ -173,6 +173,18 @@ pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Reques
     tx
 }
 
+/// A worker with a connection of its own, for a call that can't wait behind
+/// another (`cover`): stopping a recording can hold the first for minutes.
+#[allow(dead_code)] // The Rune app's.
+pub fn start_urgent(deliver: impl Fn(Update) + Send + 'static) -> Sender<Request> {
+    let (tx, rx) = channel();
+    thread::Builder::new()
+        .name("isocastd urgent calls".into())
+        .spawn(move || worker(rx, deliver))
+        .expect("spawn a thread");
+    tx
+}
+
 fn worker(rx: Receiver<Request>, deliver: impl Fn(Update)) {
     let mut client: Option<(Client, u64)> = None;
     while let Ok(request) = rx.recv() {

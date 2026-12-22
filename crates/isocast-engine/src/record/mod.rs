@@ -4,7 +4,7 @@
 use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -15,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, SecondsFormat};
 use isocast_protocol::manifest::{
-    AudioStop, MANIFEST_VERSION, ManifestAudio, ManifestEncoder, ManifestFile, Marker, SceneChange,
-    SessionManifest, SessionStatus,
+    AudioStop, CoverSpan, MANIFEST_VERSION, ManifestAudio, ManifestEncoder, ManifestFile, Marker,
+    SceneChange, SessionManifest, SessionStatus,
 };
 use isocast_protocol::{
     AudioSettings, CanvasId, Container, Filter, PROGRAM, PanLaw, Setup, SourceKind, Transition,
@@ -28,6 +28,7 @@ pub use isocast_protocol::api::{
 };
 
 use crate::audio_filter::LiveAudioFilters;
+use crate::cover::Cover;
 
 mod disk;
 mod engine;
@@ -147,6 +148,9 @@ pub struct RecordOptions<'a> {
     /// Called once every file is created and the sources are starting,
     /// with the paths being written.
     pub on_start: Option<OnStart<'a>>,
+    /// The split was committed at this host-clock boundary. Called on the
+    /// coordinator before the reply, even if the caller has gone away.
+    pub on_split: Option<OnSplit<'a>>,
     /// Called about once a second while recording, with live counters.
     pub on_status: Option<OnStatus<'a>>,
     /// Called as each take finishes (a split's take once its files are
@@ -176,8 +180,9 @@ pub struct SessionControl {
     /// boundary may bypass the live jitter delay. Zero keeps normal pacing.
     mix_drain_until: AtomicI64,
     frames: Mutex<Frames>,
-    /// Each audio source's mix settings, which can change while recording.
-    audio: Mutex<BTreeMap<String, AudioSettings>>,
+    /// Each audio source's mix settings, which can change while recording,
+    /// and whether it is a microphone.
+    audio: Mutex<BTreeMap<String, (AudioSettings, bool)>>,
     /// Live Twitch outputs that reserved an archive track at stream start.
     pub(crate) vod_outputs: AtomicU32,
     pub(crate) vod_requested: AtomicBool,
@@ -204,6 +209,9 @@ pub struct SessionControl {
     /// The data store text shows keys of (`data = "key"`): the daemon's,
     /// or one of its own.
     data: Arc<crate::data::DataStore>,
+    /// Whether viewers see the cover instead of what is on air: the
+    /// daemon's, shared by every canvas and by each engine it starts.
+    cover: Arc<Cover>,
 }
 
 /// The rate a client's monitor is taken to show the program or studio
@@ -299,6 +307,9 @@ struct ControlState {
     epoch: Option<Time>,
     /// When each take starts; the first at `epoch`.
     takes: Vec<Time>,
+    /// Take starts whose final manifest has already captured the timeline.
+    /// A later take can finish first if an earlier writer is still draining.
+    sealed_takes: BTreeSet<Time>,
     markers: Vec<(Time, String)>,
     /// Scene switches: when, to which scene, how.
     scenes: Vec<(Time, Arc<str>, Transition)>,
@@ -320,6 +331,20 @@ struct ControlState {
     /// reply: the generation, the recoverable seconds (if every file
     /// confirmed) and the files' commit errors.
     pause_outcome: Option<(u64, Option<f64>, Vec<String>)>,
+}
+
+/// A marker and the exact host times used to place it in the manifest.
+#[derive(Debug)]
+pub struct PlacedMarker {
+    pub placed: Time,
+    pub target: Time,
+    pub take: u32,
+    pub seconds: f64,
+}
+
+#[derive(Debug)]
+pub enum MarkerRefused {
+    Ended(u32, f64),
 }
 
 /// The take a split began.
@@ -496,6 +521,17 @@ impl SessionControl {
         self.state.lock().epoch
     }
 
+    /// The final host-clock boundary set by the recording coordinator.
+    pub fn recording_end(&self) -> Option<Time> {
+        self.state.lock().end
+    }
+
+    /// When take `take` (1-based) starts on the host clock, if known.
+    pub fn take_start(&self, take: u32) -> Option<Time> {
+        take.checked_sub(1)
+            .and_then(|i| self.state.lock().takes.get(i as usize).copied())
+    }
+
     /// A pause reply waits for its manifest checkpoint as well as its cut.
     pub fn pause_saved(&self, generation: u64) -> Result<bool, String> {
         let state = self.state.lock();
@@ -554,6 +590,16 @@ impl SessionControl {
         }
     }
 
+    /// This control, covered whenever `cover` is.
+    pub fn with_cover(mut self, cover: Arc<Cover>) -> Self {
+        self.cover = cover;
+        self
+    }
+
+    pub(crate) fn cover(&self) -> &Arc<Cover> {
+        &self.cover
+    }
+
     /// The data store bound text reads.
     pub fn data(&self) -> &Arc<crate::data::DataStore> {
         &self.data
@@ -571,6 +617,50 @@ impl SessionControl {
         Ok(state.place(at))
     }
 
+    /// Stamp and insert under the same timeline lock as split and finalization.
+    /// Honor the original time until that take's final snapshot. Afterward
+    /// keep the marker at the start of the take on air when it was placed.
+    pub fn marker_now(
+        &self,
+        now: impl FnOnce() -> Time,
+        back: Duration,
+        label: String,
+    ) -> Result<PlacedMarker, MarkerRefused> {
+        let mut state = self.state.lock();
+        let placed = now();
+        if let Err((take, seconds)) = state.check_end(placed) {
+            return Err(MarkerRefused::Ended(take, seconds));
+        }
+        if state.finished {
+            let (take, seconds) = state.place(placed).unwrap_or((1, 0.0));
+            return Err(MarkerRefused::Ended(take, seconds));
+        }
+        let mut target = placed - back;
+        if let Some(&first) = state.takes.first() {
+            target = target.max(first);
+            if let Some(start) = state.takes.iter().rev().find(|&&t| t <= target)
+                && state.sealed_takes.contains(start)
+            {
+                target = state
+                    .takes
+                    .iter()
+                    .rev()
+                    .find(|&&t| t <= placed)
+                    .copied()
+                    .unwrap_or(first);
+            }
+        }
+        let (take, seconds) = state.place(target).unwrap_or((1, 0.0));
+        state.markers.push((target, label));
+        state.changed = true;
+        Ok(PlacedMarker {
+            placed,
+            target,
+            take,
+            seconds,
+        })
+    }
+
     /// Record that `scene` went on air at `at` with `transition`; see
     /// [`SessionControl::marker`]. A switch after the recording's end
     /// still changes the program, but isn't on the recording's timeline.
@@ -586,6 +676,7 @@ impl SessionControl {
         // independent canvas interrupt the main program's transition.
         let stingers = self.stingers.lock();
         let sound = if let TransitionKind::Stinger(stinger) = &transition.kind
+            && !self.cover.is_on()
             && !state.scenes.is_empty()
             && stingers.get(&stinger.file).is_some_and(|(_, audio)| *audio)
         {
@@ -780,9 +871,22 @@ impl SessionControl {
     /// sources, and its pan law, for the program mix (and filtered ISO
     /// audio) from now on. Sync offsets apply from the next recording.
     pub fn set_audio(&self, setup: &Setup) {
+        self.set_audio_from(setup, &[]);
+    }
+
+    /// [`SessionControl::set_audio`], with the sources that capture a
+    /// microphone now whatever `setup` says they are (one whose kind
+    /// changed runs as it was until it reopens).
+    fn set_audio_from(&self, setup: &Setup, microphones: &[String]) {
         let mut audio = self.audio.lock();
         for source in setup.sources.iter().filter(|s| s.kind.has_audio()) {
-            audio.insert(source.id.clone(), source.audio);
+            audio.insert(
+                source.id.clone(),
+                (
+                    source.audio,
+                    source.kind.is_microphone() || microphones.contains(&source.id),
+                ),
+            );
         }
         self.vod_requested
             .store(setup.wants_vod_audio(), Ordering::Release);
@@ -813,7 +917,9 @@ impl SessionControl {
     }
 
     fn audio_settings(&self, id: &str) -> Option<AudioSettings> {
-        self.audio.lock().get(id).copied()
+        let (mut settings, microphone) = self.audio.lock().get(id).copied()?;
+        settings.muted |= microphone && self.cover.is_muting();
+        Some(settings)
     }
 
     fn pan_law(&self) -> PanLaw {
@@ -866,6 +972,7 @@ impl SessionControl {
         let mut state = self.state.lock();
         state.epoch = Some(epoch);
         state.takes = vec![epoch];
+        state.sealed_takes.clear();
         state.markers.clear();
         state.end = None;
         state.split = None;
@@ -893,7 +1000,12 @@ impl SessionControl {
             scene: scene.clone(),
             from: None,
         };
-        if index > 0 && !transition.is_cut() && at >= *switched && transition.duration_ms > 0 {
+        if index > 0
+            && !transition.is_cut()
+            && at >= *switched
+            && transition.duration_ms > 0
+            && self.cover.lets_finish(*switched)
+        {
             let duration = Duration::from_millis(transition.duration_ms.into());
             let progress = at.saturating_since(*switched).as_secs_f64() / duration.as_secs_f64();
             if progress < 1.0 {
@@ -919,10 +1031,32 @@ impl SessionControl {
         std::mem::take(&mut state.changed).then_some(state.pause_generation)
     }
 
+    /// When the take running from `from` until `until` was covered, on its
+    /// timeline.
+    fn covers(&self, from: Time, until: Time) -> Vec<CoverSpan> {
+        let state = self.state.lock();
+        let cuts = state.clock.as_ref().map(|clock| clock.state.read());
+        let seconds = |at: Time| match &cuts {
+            Some(cuts) => cuts.map(at).saturating_since(cuts.map(from)).as_secs_f64(),
+            None => at.saturating_since(from).as_secs_f64(),
+        };
+        self.cover
+            .spans(from, until)
+            .into_iter()
+            .map(|(start, end)| CoverSpan {
+                start_seconds: seconds(start),
+                end_seconds: end.map(seconds),
+            })
+            .collect()
+    }
+
     /// Markers and scene switches of the take running from `from` until
     /// `until`, on its timeline. The scene on air when it starts is at 0.
-    fn timeline(&self, from: Time, until: Time) -> (Vec<Marker>, Vec<SceneChange>) {
-        let state = self.state.lock();
+    fn timeline(&self, from: Time, until: Time, seal: bool) -> (Vec<Marker>, Vec<SceneChange>) {
+        let mut state = self.state.lock();
+        if seal {
+            state.sealed_takes.insert(from);
+        }
         let cuts = state.clock.as_ref().map(|clock| clock.state.read());
         let seconds = |at: Time| match &cuts {
             Some(cuts) => cuts.map(at).saturating_since(cuts.map(from)).as_secs_f64(),
@@ -979,6 +1113,8 @@ pub type OnStatus<'a> = &'a (dyn Fn(&LiveStatus) + Sync);
 /// platform's encoder admission; empty where there is nothing to say).
 pub type OnStart<'a> = &'a (dyn Fn(&[PathBuf], &Path, &[String]) + Sync);
 
+pub type OnSplit<'a> = &'a (dyn Fn(u32, Time, &Path) + Sync);
+
 /// Called with a finished take's number (from 1), its manifest's path and
 /// the manifest as written.
 pub type OnTake<'a> = &'a (dyn Fn(u32, &Path, &SessionManifest) + Sync);
@@ -1019,10 +1155,9 @@ struct FilePlan {
     commit_requested: AtomicU64,
     commit_at: AtomicI64,
     commit_done: AtomicU64,
-    /// The generation whose commit failed, and why: the file is failed
-    /// from then on, and that pause promises nothing for it.
-    commit_failed: AtomicU64,
-    commit_error: Mutex<Option<String>>,
+    /// A terminal error ends only this take's file. It also answers any
+    /// pending or later pause commit for that file.
+    stopped: std::sync::OnceLock<String>,
     /// A finalized movie can be playable even when its source failed. Keep
     /// its actual duration and tail repeats instead of inferring them later.
     failed_report: Mutex<Option<FileReport>>,
@@ -1059,8 +1194,15 @@ pub enum Packet<F> {
     Video {
         frame: F,
         pts: Time,
+        /// Cover generation sampled before drawing the program (zero for ISO).
+        cover: u64,
     },
     Audio {
+        /// Cover generation sampled before mixing the program (zero for raw PCM).
+        cover: u64,
+        /// Raw microphone PCM only: the last mute before capture admission.
+        /// A picture-only cover leaves this stamp alone.
+        mic_cut: Option<i64>,
         track: usize,
         samples: Arc<[f32]>,
         /// Twitch archive PCM on the same clock, sharing the live buffer
@@ -1071,9 +1213,7 @@ pub enum Packet<F> {
     /// An ISO file's frame for `pts` that encoder admission left out
     /// before it was drawn (see [`pressure::IsoCredit`]): the file counts
     /// the tick as a refused frame.
-    Skipped {
-        pts: Time,
-    },
+    Skipped { pts: Time },
 }
 
 /// What the session's opened sources deliver: video size and rate, and
@@ -1357,8 +1497,7 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
                     commit_requested: AtomicU64::new(0),
                     commit_at: AtomicI64::new(i64::MIN),
                     commit_done: AtomicU64::new(0),
-                    commit_failed: AtomicU64::new(0),
-                    commit_error: Mutex::new(None),
+                    stopped: Default::default(),
                     failed_report: Mutex::new(None),
                     encoder: Mutex::new(None),
                     audio: audio.clone(),
@@ -1806,7 +1945,7 @@ fn take_manifest<P: Platform>(
         })
         .collect();
     let (markers, scenes) = control.map_or_else(Default::default, |control| {
-        control.timeline(take.epoch, take.end.unwrap_or(Time::MAX))
+        control.timeline(take.epoch, take.end.unwrap_or(Time::MAX), finished)
     });
     let mut manifest = SessionManifest {
         version: MANIFEST_VERSION,
@@ -1845,7 +1984,7 @@ fn take_manifest<P: Platform>(
             .find(|(canvas, _)| canvas.is_vertical())
             .map_or_else(Vec::new, |(_, control)| {
                 control
-                    .timeline(take.epoch, take.end.unwrap_or(Time::MAX))
+                    .timeline(take.epoch, take.end.unwrap_or(Time::MAX), false)
                     .1
             }),
         canvas_scenes: canvas_controls
@@ -1855,11 +1994,14 @@ fn take_manifest<P: Platform>(
                 (
                     canvas.to_string(),
                     control
-                        .timeline(take.epoch, take.end.unwrap_or(Time::MAX))
+                        .timeline(take.epoch, take.end.unwrap_or(Time::MAX), false)
                         .1,
                 )
             })
             .collect(),
+        covers: control.map_or_else(Vec::new, |c| {
+            c.covers(take.epoch, take.end.unwrap_or(Time::MAX))
+        }),
         pauses: control.map_or_else(Vec::new, |c| {
             let state = c.state.lock();
             state.clock.as_ref().map_or_else(Vec::new, |clock| {
@@ -2926,6 +3068,25 @@ mod tests {
     }
 
     #[test]
+    fn program_snapshot_never_returns_an_old_or_late_gpu_frame() {
+        let cover = Arc::new(Cover::default());
+        let slot = FrameSlot::program(Arc::new(Timeline::default()), &cover);
+        let t = Time::from_nanos(1);
+        slot.push_program(42, t, 0);
+        assert_eq!(wait_for_frame(&slot), Some((42, t)));
+        cover.on(t, true);
+        assert!(slot.newest_timed().is_none());
+        assert!(slot.wait_from(t, Duration::ZERO).is_none());
+        assert!(slot.wait_any(Duration::ZERO).is_none());
+        slot.push_program(0, t, 1);
+        slot.push_program(43, t, 0);
+        assert_eq!(wait_for_frame(&slot), Some((0, t)));
+        cover.off(t);
+        cover.on(t, true);
+        assert!(slot.newest_timed().is_none());
+    }
+
+    #[test]
     fn first_picture_arrives_late() {
         let slot = slot();
         let pusher = {
@@ -3013,6 +3174,35 @@ mod tests {
     }
 
     #[test]
+    fn backdating_cannot_write_an_already_closed_manifest() {
+        let control = SessionControl::default();
+        let t = |s: i64| Time::from_nanos(s * 1_000_000_000);
+        control.begin_recording(
+            t(10),
+            Arc::new(pause::RecordingClock::new(t(10), [30].into_iter())),
+        );
+        control.begin_take(t(30));
+        let mark =
+            |now, back| control.marker_now(|| t(now), Duration::from_secs(back), "here".into());
+        assert_eq!(mark(20, 15).unwrap().target, t(10));
+        assert_eq!(mark(29, 1).unwrap().take, 1);
+        // Still draining: take 1 can capture the original time.
+        let late = mark(30, 1).unwrap();
+        assert_eq!((late.take, late.seconds), (1, 19.0));
+        let sealed = control.timeline(t(10), t(30), true).0;
+        assert_eq!(sealed.len(), 3);
+        assert_eq!(mark(32, 2).unwrap().take, 2);
+        // Even when another split is scheduled, use the take on air now.
+        control.begin_take(t(34));
+        let moved = mark(33, 10).unwrap();
+        assert_eq!((moved.take, moved.seconds, moved.target), (2, 0.0, t(30)));
+        assert_eq!(control.timeline(t(10), t(30), false).0, sealed);
+        assert_eq!(control.timeline(t(30), t(34), true).0.len(), 2);
+        control.end_recording(t(35));
+        assert!(matches!(mark(36, 3), Err(MarkerRefused::Ended(3, _))));
+    }
+
+    #[test]
     fn manifest_timeline_records_resolved_transition_across_all_precedence_levels() {
         let setup = Setup::from_toml(
             r##"
@@ -3066,7 +3256,7 @@ encoder = { codec = "hevc", quality = 70 }
         let tr4 = setup.resolve_transition(Some("b"), "a", Some(&explicit));
         let _ = control.switch_scene(t0 + Duration::from_secs(5), "a".into(), tr4.clone());
 
-        let (_, scenes) = control.timeline(t0, t0 + Duration::from_secs(10));
+        let (_, scenes) = control.timeline(t0, t0 + Duration::from_secs(10), false);
         assert_eq!(scenes.len(), 6);
         assert_eq!(scenes[0].transition, None);
         assert_eq!(scenes[1].transition, Some(tr1));
@@ -3156,6 +3346,7 @@ rect = { x = 0, y = 0, width = 1920, height = 1080 }
             }],
             vertical_scenes: Vec::new(),
             canvas_scenes: BTreeMap::new(),
+            covers: Vec::new(),
             pauses: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),

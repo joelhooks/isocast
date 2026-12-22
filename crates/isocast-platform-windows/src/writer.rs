@@ -314,10 +314,13 @@ impl VideoWriter {
         let start = self
             .start
             .context("audio: start the file before appending")?;
-        if pts < start {
+        // Counted in samples: a file can start on a picture whose time was
+        // rounded 1 ns past the audio block that begins there.
+        let ticks = pts.ticks_since(start, RATE);
+        if ticks < 0 {
             bail!("audio.pts: must not precede the file start; clip upstream");
         }
-        u64::try_from(pts.ticks_since(start, RATE)).context("audio.pts: invalid saved timestamp")
+        u64::try_from(ticks).context("audio.pts: invalid saved timestamp")
     }
 
     fn append_samples(&mut self, index: usize, samples: &[f32], pts: Time) -> Result<bool> {

@@ -24,6 +24,7 @@ use crate::daemon::CallError;
 use crate::{App, kit};
 
 pub use notice::changed;
+pub(crate) use words::day;
 
 const PAGE: usize = 50;
 /// The engine's own limit on a page.

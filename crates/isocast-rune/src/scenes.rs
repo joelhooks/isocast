@@ -178,7 +178,9 @@ fn scene_row(s: &App, scene: &Scene, index: usize, count: usize, selected: bool)
         });
 
     if program || preview {
-        let (tag, description, tint) = if program {
+        let (tag, description, tint) = if program && crate::cover::on(s).is_some() {
+            ("PGM", "Comes back when you uncover", kit::dim())
+        } else if program {
             (
                 if live { "LIVE" } else { "PGM" },
                 "On air",
@@ -478,6 +480,10 @@ pub fn dialog(s: &App) -> Option<El> {
                 .child(kit::button("scenes:duplicate", "Duplicate…", |s| {
                     let id = s.arg.clone();
                     open(s, "scenes:duplicate", &id);
+                }))
+                .child(kit::button("scenes:later", "Switch Later…", |s| {
+                    let id = s.arg.clone();
+                    crate::cues::open_for(s, Some(&id));
                 }))
                 .child(kit::danger("scenes:delete", "Remove…", |s| {
                     let id = s.arg.clone();

@@ -438,6 +438,7 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
     ));
     let setup = Setup {
         virtual_camera: Default::default(),
+        cover: Default::default(),
         developer: Default::default(),
         governor: Default::default(),
         version: SETUP_VERSION,

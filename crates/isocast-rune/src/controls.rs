@@ -84,7 +84,7 @@ fn live(s: &App) -> Option<&LiveStatus> {
     s.session.status.as_ref()?.live.as_ref()
 }
 
-fn recording(s: &App) -> bool {
+pub(crate) fn recording(s: &App) -> bool {
     s.session
         .status
         .as_ref()
@@ -288,21 +288,29 @@ fn marker(s: &mut App, named: bool) {
     let draft = s.controls.marker.clone();
     let epoch = s.session.record_epoch;
     s.controls.busy_marker = true;
-    request::<Marked>(s, Method::Marker { label }, move |s, result| {
-        s.controls.busy_marker = false;
-        match result {
-            Ok(m) => {
-                if named && epoch == s.session.record_epoch && s.controls.marker == draft {
-                    s.controls.marker.clear();
+    request::<Marked>(
+        s,
+        Method::Marker {
+            label,
+            back_seconds: None,
+        },
+        move |s, result| {
+            s.controls.busy_marker = false;
+            match result {
+                Ok(m) => {
+                    if named && epoch == s.session.record_epoch && s.controls.marker == draft {
+                        s.controls.marker.clear();
+                    }
+                    let detail = match m.take {
+                        Some(take) => format!("Take {take} at {:.1} s", m.time_seconds),
+                        None => format!("{:.1} s", m.time_seconds),
+                    };
+                    s.toast(format!("Marked “{}” · {detail}", m.label));
                 }
-                s.toast(format!(
-                    "Marked “{}” · Take {} at {:.1} s",
-                    m.label, m.take, m.time_seconds
-                ));
+                Err(e) => failed(s, "Couldn’t add the marker", e),
             }
-            Err(e) => failed(s, "Couldn’t add the marker", e),
-        }
-    });
+        },
+    );
 }
 
 fn split(s: &mut App) {
@@ -342,12 +350,32 @@ pub(crate) fn live_on_twitch(s: &App) -> impl Iterator<Item = &StreamStatus> {
         .filter(|x| x.service == StreamService::Twitch && x.state == StreamState::Live)
 }
 
-fn stream_on(s: &App) -> bool {
+pub(crate) fn stream_on(s: &App) -> bool {
     s.session
         .stream
         .as_ref()
         .is_some_and(StreamStatus::is_active)
         || extra_streams(s).any(|(_, streams)| streams.iter().any(StreamStatus::is_active))
+}
+
+/// The canvases whose program is being streamed or recorded.
+pub(crate) fn programs(s: &App) -> Vec<CanvasId> {
+    let streamed = |canvas: CanvasId| {
+        std::iter::once((CanvasId::Main, s.session.streams.as_slice()))
+            .chain(extra_streams(s))
+            .any(|(of, streams)| of == canvas && streams.iter().any(StreamStatus::is_active))
+    };
+    // The setup may already say otherwise, for the next take.
+    let recorded = |canvas: CanvasId| {
+        let name = canvas.program();
+        live(s).is_some_and(|live| live.files.iter().any(|file| file.source == name))
+    };
+    let canvases = s.session.setup.as_deref().map(|setup| setup.canvas_ids());
+    canvases
+        .into_iter()
+        .flatten()
+        .filter(|canvas| streamed(*canvas) || recorded(*canvas))
+        .collect()
 }
 
 fn can_stream(s: &App) -> bool {
@@ -818,10 +846,12 @@ pub fn dock(s: &App) -> El {
                 s.exit = true;
             }
         }));
-    kit::dock("Controls", body, footer).on_layout(|s: &mut App, [_, _, w, h]| {
-        s.controls.dock_width = w;
-        s.controls.dock_height = h;
-    })
+    kit::dock_with("Controls", crate::cover::heading(s), body, footer).on_layout(
+        |s: &mut App, [_, _, w, h]| {
+            s.controls.dock_width = w;
+            s.controls.dock_height = h;
+        },
+    )
 }
 
 fn close_button() -> El {
@@ -839,7 +869,7 @@ fn sheet(s: &App, title: &str, width: f32, body: El, footer: El) -> El {
     kit::sheet(title, width, viewport, footer)
 }
 
-fn form_row(label: &str, field: El) -> El {
+pub(crate) fn form_row(label: &str, field: El) -> El {
     row()
         .w_full()
         .items_center()
@@ -850,7 +880,7 @@ fn form_row(label: &str, field: El) -> El {
 
 // Keep pickers usable on platforms without native pop-up menus as well as
 // in the keyboard-driven UI. At most one list is expanded in the sheet.
-fn picker(
+pub(crate) fn picker(
     s: &App,
     key: &'static str,
     label: &'static str,

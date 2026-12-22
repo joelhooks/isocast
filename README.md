@@ -94,6 +94,10 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
 - **Stream starter:** `isocast template apply stream-starter` makes Starting
   soon, Live, Camera, Be right back and Ending scenes from your screen,
   camera and microphone, with a countdown, your handle and Twitch chat.
+- **Cover:** one key hides everything from viewers and mutes your
+  microphones, and the same key puts it back.
+- **Cues and past shows:** scenes that switch by themselves at a time or when
+  a countdown ends, and a log of every show with chapters to copy.
 - **Leave out of Twitch VOD:** play music live and keep it out of the
   recording Twitch saves.
 - Scenes and sources: screens, windows, cameras, microphones, desktop
@@ -455,8 +459,8 @@ Linux, yes: Ubuntu 24.04 and Debian 12. Windows has an early x64 preview
 
 - [Getting started](docs/getting-started.md),
   [recording](docs/recording.md), [streaming](docs/streaming.md)
-- [Hotkeys](docs/hotkeys.md), [scenes as code](docs/scenes.md),
-  [plugins](docs/plugins.md)
+- [Hotkeys](docs/hotkeys.md), [cues](docs/cues.md),
+  [scenes as code](docs/scenes.md), [plugins](docs/plugins.md)
 - [Let an AI agent run Isocast](docs/agents.md)
 - References: [CLI](docs/cli.md), [setup files](docs/setup-reference.md),
   [MCP tools for agents](docs/mcp-tools.md)

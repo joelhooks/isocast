@@ -28,6 +28,14 @@ pub struct State {
     recheck: Option<f64>,
 }
 
+/// The keys bound to `action`, as people read them.
+pub fn chord(setup: &isocast_protocol::Setup, action: &str) -> Option<String> {
+    let (bindings, _) = setup.hotkeys.usable();
+    let keys = &bindings.values().find(|b| b.action == action)?.keys;
+    let between = if cfg!(target_os = "macos") { "" } else { "+" };
+    Some(input::keycaps(keys).join(between))
+}
+
 struct Edit {
     row: String,
     id: String,

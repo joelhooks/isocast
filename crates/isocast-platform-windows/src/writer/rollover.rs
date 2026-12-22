@@ -443,9 +443,29 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn audio_poll_timeout_keeps_the_triggering_chunk_in_order_for_the_prefix() {
+    fn a_part_takes_the_audio_block_that_starts_within_a_sample_of_its_cut() {
+        let (folder, mut writer) = twelve_fps("cut");
+        // Slot 40 at 12 fps, rounded up; the first movie's audio ended there.
+        let cut = Time::from_nanos(3_333_333_334);
+        let block = Time::from_nanos(3_333_333_333);
+        writer.start(cut).unwrap();
+        assert!(writer.route_audio(0, &[0.25; 480], block).unwrap());
+        assert_eq!(writer.audio[0].input_frames, 480);
+        let early = Time::from_nanos(3_333_300_000); // more than a sample
+        let error = writer.route_audio(0, &[0.25; 480], early).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must not precede the file start")
+        );
+        writer.closed = true;
+        drop(writer);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn twelve_fps(name: &str) -> (PathBuf, VideoWriter) {
         let folder = std::env::temp_dir().join(format!(
-            "isocast-ack-pcm-{}-{}",
+            "isocast-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -466,13 +486,19 @@ mod tests {
             audio: vec![AudioTrackSpec { channels: 1 }],
         };
         let reserved = mp4::Writer::create(&spec.path, spec.container, spec.created).unwrap();
-        let mut writer = VideoWriter::part(
+        let writer = VideoWriter::part(
             &spec,
             VideoCodec::H264,
             12 * FRAME_DURATION,
             reserved,
             VideoWriter::audio_tracks(&spec).unwrap(),
         );
+        (folder, writer)
+    }
+
+    #[test]
+    fn audio_poll_timeout_keeps_the_triggering_chunk_in_order_for_the_prefix() {
+        let (folder, mut writer) = twelve_fps("ack-pcm");
         let zero = Time::from_nanos(0);
         let at = zero.add_ticks(480, RATE);
         writer.start(zero).unwrap();

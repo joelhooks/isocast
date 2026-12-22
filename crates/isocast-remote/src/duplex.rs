@@ -176,6 +176,12 @@ impl Duplex {
         self.shared.state.lock().unwrap().nonblocking = nonblocking;
         Ok(())
     }
+
+    /// Discard queued bytes and terminate this pipe immediately.
+    pub fn abort(&self) {
+        self.close_handle().close();
+    }
+
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         let mut state = self.shared.state.lock().unwrap();
         if matches!(how, Shutdown::Read | Shutdown::Both) {
@@ -356,9 +362,9 @@ fn drive(
             tls.send_close_notify();
             close_sent = true;
         }
-        state.flushing = tls.wants_write();
-        drop(state);
-
+        // Keep the bounded, nonblocking write under the pipe lock so an
+        // abort cannot return with a driver still handing off encrypted
+        // bytes. No other lock is taken here; drop state before polling.
         while tls.wants_write() {
             match tls.write_tls(socket) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -369,7 +375,6 @@ fn drive(
             }
         }
 
-        let mut state = shared.state.lock().unwrap();
         state.flushing = tls.wants_write();
         if close_sent && !state.flushing {
             state.write_shutdown = None;
@@ -489,4 +494,66 @@ fn drive(
             }
         }
     }
+}
+
+#[test]
+fn abort_discards_a_stalled_program_write_instead_of_draining_it() -> io::Result<()> {
+    use crate::{Hooks, Identity, PairedClient, Pins, Server, pairing::Pairing};
+    let engine = Arc::new(Identity::from_pkcs8(&Identity::generate()?)?);
+    let viewer = Identity::from_pkcs8(&Identity::generate()?)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = Server::bind(
+        engine.clone(),
+        vec![PairedClient {
+            spki: viewer.spki().to_vec(),
+            name: "test preview".into(),
+        }],
+        Arc::new(Pairing::default()),
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Some(0),
+        Hooks {
+            on_link: Box::new(|_| false),
+            paired: Box::new(|_, _| unreachable!()),
+            connected: Box::new(move |stream| {
+                let _ = tx.send(stream);
+            }),
+        },
+    )?;
+    let pins = Arc::new(Pins::default());
+    pins.insert(engine.spki().to_vec())?;
+    let mut reader = crate::connect(server.local_addr(), crate::client_config(&viewer, pins)?)?;
+    let mut writer = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Stop reading until both the socket and the bounded pipe are full.
+    writer.set_write_timeout(Some(Duration::from_millis(200)))?;
+    let mut accepted = 0;
+    let mut block = vec![1; CAPACITY];
+    loop {
+        match writer.write(&block) {
+            Ok(n) => accepted += n,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => break,
+            Err(err) => return Err(err),
+        }
+    }
+    let cut = writer.try_clone()?;
+    writer.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let flush = std::thread::spawn(move || writer.flush());
+    cut.abort();
+    assert_eq!(
+        flush.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    // Bytes already handed to the kernel may arrive. The pending write
+    // must stay incomplete even when the peer resumes reading.
+    reader.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut received = 0;
+    loop {
+        match reader.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => received += n,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(err),
+            Err(_) => break,
+        }
+    }
+    assert!(received < accepted);
+    Ok(())
 }
