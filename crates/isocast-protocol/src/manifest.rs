@@ -170,6 +170,11 @@ pub struct SessionManifest {
     /// by canvas id, on the same recording clock.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub canvas_scenes: std::collections::BTreeMap<String, Vec<SceneChange>>,
+    /// Spans when `cover` hid the program: every program file shows the
+    /// cover then, whatever `scenes` says was on air under it. Absent when
+    /// there were none, and in older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<CoverSpan>,
     /// Spans cut out of this take. Old manifests have no pauses.
     #[serde(default)]
     pub pauses: Vec<Pause>,
@@ -256,6 +261,14 @@ pub struct Pause {
     /// were inferred from cut time and are intentionally not read or emitted.
     #[serde(default)]
     pub recoverable_seconds_at_pause: Option<f64>,
+}
+
+/// When the program was covered, on the session timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CoverSpan {
+    pub start_seconds: f64,
+    /// Null while it is still covered, or if it was to the take's end.
+    pub end_seconds: Option<f64>,
 }
 
 /// A labelled moment on the session timeline.

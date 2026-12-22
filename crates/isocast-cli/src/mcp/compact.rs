@@ -1005,6 +1005,20 @@ pub(crate) fn compact_status_value(full: Value) -> Value {
             out.insert(key.into(), v.clone());
         }
     }
+    if let Some(cues) = obj.get("cues").and_then(Value::as_object) {
+        let mut summary = cues.clone();
+        if let Some(next) = summary.get_mut("next").and_then(Value::as_object_mut) {
+            next.retain(|k, _| matches!(k.as_str(), "id" | "words" | "problem" | "by"));
+        }
+        out.insert("cues".into(), Value::Object(summary));
+    }
+    if let Some(cover) = obj.get("cover").and_then(Value::as_object)
+        && cover.get("on") == Some(&Value::Bool(true))
+    {
+        let mut summary = cover.clone();
+        summary.retain(|k, _| matches!(k.as_str(), "on" | "since" | "reason" | "by"));
+        out.insert("cover".into(), Value::Object(summary));
+    }
     if let Some(files) = obj.get("files").and_then(Value::as_array)
         && !files.is_empty()
     {
@@ -1400,6 +1414,27 @@ mod tests {
         assert!(short.get("engine").is_none());
         assert_eq!(short["streams"][0]["key_set"], false);
         assert!(short["streams"][0].get("extra_internal").is_none());
+        assert!(short.get("cues").is_none());
+        assert!(
+            compact_status_value(json!({"cover":{"on":false}}))
+                .get("cover")
+                .is_none()
+        );
+        let short = compact_status_value(json!({
+            "cover": {"on":true,"by":"mcp:desk","reason":"break","since":"12:00","muted":["mic"]},
+            "cues": {"waiting":2,"held":true,"next":{"id":"wrap","words":"end the stream","do":{}},
+                     "following":["stop recording"]}
+        }));
+        assert_eq!(
+            short["cover"],
+            json!({"on":true,"by":"mcp:desk","reason":"break","since":"12:00"})
+        );
+        assert_eq!(
+            short["cues"]["next"],
+            json!({"id":"wrap","words":"end the stream"})
+        );
+        assert_eq!(short["cues"]["held"], true);
+        assert_eq!(short["cues"]["following"][0], "stop recording");
     }
 
     #[test]

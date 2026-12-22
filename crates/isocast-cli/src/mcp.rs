@@ -12,6 +12,7 @@ use isocast_protocol::api::{
     StreamStartParams, Streaming, Switched, TuneParams, Tuning,
 };
 use isocast_protocol::change::Change;
+use isocast_protocol::cues::{CueCancelParams, CueHoldParams, CueList, CueSetParams};
 use isocast_protocol::data::{DataGetParams, DataRevision, DataSetParams, DataValues};
 use isocast_protocol::devices::{Devices, PermissionsReport};
 use isocast_protocol::hotkeys::{
@@ -49,6 +50,7 @@ pub mod js;
 pub mod search;
 
 use clap::{Subcommand, ValueEnum};
+use isocast_protocol::cover::{CoverParams, Covered};
 use isocast_protocol::remote::{
     RemoteEnableParams, RemoteIdentity, RemotePairWindow, RemotePeer, RemoteRevokeParams,
     RemoteStatus,
@@ -426,6 +428,9 @@ struct OpenPermissionSettingsParams {
 struct AddMarkerParams {
     /// What happens at this moment, like "intro" or "take 2".
     label: String,
+    /// Optional seconds to shift the marker earlier (to mark what just happened);
+    /// if the target take has closed, the marker goes at the current take's start.
+    back_seconds: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2429,6 +2434,33 @@ impl Isocast {
     }
 
     #[tool(
+        description = "Hide everything viewers see, at once, or put it back: call it the moment \
+                       something private (a key, a message, a person) is or may be on screen, \
+                       and ask questions after. on true hard-cuts every canvas, stream, \
+                       recording's program file and the virtual camera to the setup's \
+                       cover.scene (or black) and mutes the microphones, whatever is on air and \
+                       in Studio Mode too; it returns once every running canvas shows it \
+                       (shown_after_ms) and is never refused. on false puts each canvas's scene \
+                       and the microphones back. The setup doesn't change. While covered, \
+                       switch_scene and take_preview choose what comes back (their reply says \
+                       covered). It stays on until turned off, even across an engine restart; \
+                       get_status has cover {on, since, reason, scene, muted}. It can't recall \
+                       what was already sent, and ISO files and the replay buffer's seconds \
+                       from before still hold it.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn cover(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<CoverParams>>,
+    ) -> Result<Json<Covered>, String> {
+        self.call(Method::Cover(params)).await
+    }
+
+    #[tool(
         description = "Mark this moment in the recording with a label; it is written to the \
                        manifest with its time.",
         annotations(
@@ -2443,8 +2475,42 @@ impl Isocast {
     ) -> Result<Json<Marked>, String> {
         self.call(Method::Marker {
             label: params.label,
+            back_seconds: params.back_seconds,
         })
         .await
+    }
+
+    #[tool(
+        description = "List recent show logs (newest first). A show begins when the first stream or recording starts and ends when the last one stops.",
+        annotations(read_only_hint = true)
+    )]
+    async fn show_list(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::show_log::ShowListParams>,
+    ) -> Result<Json<isocast_protocol::show_log::ShowList>, String> {
+        self.call(Method::ShowList(Some(p))).await
+    }
+
+    #[tool(
+        description = "Get the post-stream (or live) summary of a show: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts. Omit show for the live or most recent show.",
+        annotations(read_only_hint = true)
+    )]
+    async fn show_get(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::show_log::ShowGetParams>,
+    ) -> Result<Json<isocast_protocol::show_log::ShowSummary>, String> {
+        self.call(Method::ShowGet(Some(p))).await
+    }
+
+    #[tool(
+        description = "Generate YouTube-ready chapters from a show's scenes and markers, aligned to a stream destination clock (e.g. 'main') or recording take clock (e.g. 'take-1'). Returns chapter text (omitted when fewer than 3 chapters), structured chapters and notes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn show_chapters(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::show_log::ShowChaptersParams>,
+    ) -> Result<Json<isocast_protocol::show_log::ShowChapters>, String> {
+        self.call(Method::ShowChapters(Some(p))).await
     }
 
     #[tool(
@@ -2464,6 +2530,81 @@ impl Isocast {
             source: params.source,
         })
         .await
+    }
+
+    #[tool(
+        output_schema = rmcp::handler::server::tool::schema_for_output::<CueList>(),
+        description = "Queue actions for the engine to run by itself, so you can plan a run of \
+                       show and disconnect. Each cue has an id, when and do. when is one of \
+                       {countdown_ends: SOURCE} (an on-screen countdown reaching 0:00), \
+                       {after_seconds: N} or {at: TIME} (RFC 3339, or \"20:00\" on the engine \
+                       computer's clock), at most 24 hours ahead. do is {action, args} from \
+                       hotkeys_actions. To go to scene live when Starting soon's countdown ends, \
+                       unless the person already did: {\"cues\": [{\"id\": \"go-live\", \
+                       \"when\": {\"countdown_ends\": \"countdown\"}, \"do\": {\"action\": \
+                       \"scene.switch\", \"args\": {\"scene\": \"live\"}}}]}. Call it with \
+                       dry_run first and read text (the whole plan in words, cues already \
+                       waiting included) and notes back to the person. A cue fires once, or is \
+                       skipped if its moment passed while held or asleep. It can't start a \
+                       stream. Cues never resume after a restart. After a crash, cue_list.recent \
+                       reports lost cues as skipped.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn cue_set(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<CueSetParams>>,
+    ) -> Result<CallToolResult, String> {
+        self.cue_reply(Method::CueSet(Box::new(params))).await
+    }
+
+    #[tool(
+        output_schema = rmcp::handler::server::tool::schema_for_output::<CueList>(),
+        description = "The waiting cues in order and in words (text), whether they are held, and \
+                       in recent what became of the last ones: fired and how late, failed, \
+                       skipped or cancelled, and why.",
+        annotations(read_only_hint = true)
+    )]
+    async fn cue_list(&self) -> Result<CallToolResult, String> {
+        self.cue_reply(Method::CueList).await
+    }
+
+    #[tool(
+        output_schema = rmcp::handler::server::tool::schema_for_output::<CueList>(),
+        description = "Cancel a waiting cue by id, or every one with all: true (other people's \
+                       and agents' too).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn cue_cancel(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<CueCancelParams>>,
+    ) -> Result<CallToolResult, String> {
+        self.cue_reply(Method::CueCancel(params)).await
+    }
+
+    #[tool(
+        output_schema = rmcp::handler::server::tool::schema_for_output::<CueList>(),
+        description = "Hold every cue (on: true) or release them (on: false). Times and \
+                       countdowns keep running while held: a cue whose moment comes is skipped, \
+                       and releasing never fires the ones that were missed.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn cue_hold(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<CueHoldParams>>,
+    ) -> Result<CallToolResult, String> {
+        self.cue_reply(Method::CueHold(params)).await
     }
 }
 
@@ -2485,6 +2626,8 @@ Text in scenes can show a data key (`data = \"score.home\"`); set_data changes i
 Each recording session writes into its own project folder; list_projects finds them and \
 rename_project names one once it has stopped. export_take_nle writes a take as a Final Cut \
 Pro, Premiere Pro or Resolve project pointing at its program and ISO files. \
+cue_set queues actions for a time or the end of an on-screen countdown, like going from \
+Starting soon to Live, and the engine runs them even after you disconnect. \
 Sources and scenes are addressed by id. Errors name the field and list valid options.";
 
 #[tool_handler(name = "isocast")]
@@ -2588,6 +2731,25 @@ impl<T: JsonSchema> JsonSchema for Strict<T> {
 }
 
 impl Isocast {
+    /// Keep the full result for structured clients. Plain-text clients get
+    /// the readable plan and its notes, not a second serialized cue list.
+    async fn cue_reply(&self, method: Method) -> Result<CallToolResult, String> {
+        let listing = matches!(method, Method::CueList);
+        let Json(list): Json<CueList> = self.call(method).await?;
+        let mut text = list.text.clone();
+        for note in &list.notes {
+            text.push_str(&format!("\nNote: {note}"));
+        }
+        if listing {
+            for cue in list.recent.iter().rev().take(8).rev() {
+                text.push_str(&format!("\n{}", crate::cue::over(cue)));
+            }
+        }
+        let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+        result.structured_content = Some(serde_json::to_value(list).map_err(|e| e.to_string())?);
+        Ok(result)
+    }
+
     /// Call the daemon (launching it if needed) off the async runtime,
     /// watching its events first so get_events has what the call causes.
     async fn call<T: DeserializeOwned + Send + 'static>(
@@ -2614,6 +2776,18 @@ impl Isocast {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cue_tools_keep_their_structured_output_schema() {
+        let tools = Isocast::tool_router().list_all();
+        for name in ["cue_set", "cue_list", "cue_hold", "cue_cancel"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            let schema = tool.output_schema.as_ref().unwrap();
+            for field in ["text", "cues", "held", "recent"] {
+                assert!(schema["properties"].get(field).is_some(), "{name}.{field}");
+            }
+        }
+    }
 
     #[test]
     fn tune_encoders_is_not_marked_read_only() {

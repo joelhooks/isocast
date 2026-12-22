@@ -27,6 +27,10 @@ pub struct Feeds {
     generation: u64,
     next_mark: u32,
     changed: bool,
+    /// Linux copies a shared picture into Rune pixels. The window can
+    /// stall after polling but before it actually redraws those pixels.
+    #[cfg(target_os = "linux")]
+    displayed: std::cell::RefCell<Vec<Arc<SharedFrame>>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -57,7 +61,7 @@ struct Feed {
     mark: u32,
     want: Want,
     inbox: Arc<Inbox>,
-    gpu: Option<Arc<SharedFrame>>,
+    shared: Option<Arc<SharedFrame>>,
     pixels: Option<Pixels>,
     revision: Option<u64>,
     error: Option<String>,
@@ -146,16 +150,22 @@ impl Feeds {
         changed
     }
 
+    /// Called only after Rune has drawn a replacement or a blank frame.
+    #[cfg(target_os = "linux")]
+    pub fn drawn(&self) {
+        let mut displayed = self.displayed.borrow_mut();
+        displayed.clear();
+        displayed.extend(self.feeds.values().filter_map(|feed| feed.shared.clone()));
+    }
+
     pub fn picture(&self, target: &str) -> El {
         let blank = el().w_full().h_full();
         let Some(feed) = self.feeds.get(target) else {
             return blank;
         };
-        if feed.gpu.is_some() {
-            return crate::compositor::picture(feed.mark);
-        }
         match &feed.pixels {
             Some(pixels) => blank.pixels(pixels),
+            None if feed.shared.is_some() => crate::compositor::picture(feed.mark),
             None => blank,
         }
     }
@@ -164,7 +174,7 @@ impl Feeds {
     pub fn has_picture(&self, target: &str) -> bool {
         self.feeds
             .get(target)
-            .is_some_and(|f| f.gpu.is_some() || f.pixels.is_some())
+            .is_some_and(|f| f.shared.is_some() || f.pixels.is_some())
     }
 
     /// Offscreen capture waits for all requested monitors, including scene
@@ -187,7 +197,7 @@ impl Feeds {
     /// The compositor retains this lease through completion of the GPU pass.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn gpu_frame(&self, mark: u32) -> Option<Arc<SharedFrame>> {
-        self.feeds.values().find(|f| f.mark == mark)?.gpu.clone()
+        self.feeds.values().find(|f| f.mark == mark)?.shared.clone()
     }
 
     #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -195,7 +205,7 @@ impl Feeds {
         if let Some(feed) = self
             .feeds
             .values()
-            .find(|f| f.mark == mark && f.gpu.is_some())
+            .find(|f| f.mark == mark && f.shared.is_some())
             && feed.rejected.replace(Some(message)).is_none()
             && let Some(wake) = &self.wake
         {
@@ -207,7 +217,7 @@ impl Feeds {
 enum Update {
     #[cfg(not(target_os = "linux"))]
     Gpu(Arc<SharedFrame>),
-    Pixels(RgbaImage, Option<u64>),
+    Pixels(RgbaImage, Option<u64>, Option<Arc<SharedFrame>>),
     Lost(String),
 }
 
@@ -248,7 +258,7 @@ impl Feed {
             mark,
             want,
             inbox,
-            gpu: None,
+            shared: None,
             pixels: None,
             revision: None,
             error: thread
@@ -266,7 +276,7 @@ impl Feed {
                 if self.error.as_ref() == Some(&why) {
                     return false;
                 }
-                self.gpu = None;
+                self.shared = None;
                 self.pixels = None;
                 self.revision = None;
                 self.error = Some(why);
@@ -274,11 +284,11 @@ impl Feed {
             #[cfg(not(target_os = "linux"))]
             Some(Update::Gpu(frame)) => {
                 self.revision = frame.revision;
-                self.gpu = Some(frame);
+                self.shared = Some(frame);
                 self.pixels = None;
                 self.error = None;
             }
-            Some(Update::Pixels(image, revision)) => {
+            Some(Update::Pixels(image, revision, lease)) => {
                 let pixels = self.pixels.get_or_insert_with(Pixels::new);
                 let spare = pixels.replace(image.width(), image.height(), image.into_raw());
                 #[cfg(target_os = "linux")]
@@ -287,7 +297,7 @@ impl Feed {
                 }
                 #[cfg(not(target_os = "linux"))]
                 drop(spare);
-                self.gpu = None;
+                self.shared = lease;
                 self.revision = revision;
                 self.error = None;
             }
@@ -298,7 +308,7 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.gpu = None;
+        self.shared = None;
         let mut slot = self.inbox.slot.lock().unwrap();
         slot.want = None;
         slot.wake = None;
@@ -399,10 +409,8 @@ impl Inbox {
         // The daemon bounds this by the slots in its current and retiring
         // rings. Keep the last reference here so ordinary release IPC and GPU
         // resource destruction run on the receiver, not the window thread.
-        #[cfg(not(target_os = "linux"))]
         let mut leases = Vec::<Arc<SharedFrame>>::new();
         while let Some(next) = self.want() {
-            #[cfg(not(target_os = "linux"))]
             leases.retain(|f| Arc::strong_count(f) > 1);
             if next.shared_size() != want.shared_size() {
                 let (width, height) = next.shared_size();
@@ -416,24 +424,24 @@ impl Inbox {
                 continue;
             };
             *received = true;
+            let frame = Arc::new(frame);
+            leases.push(frame.clone());
             #[cfg(target_os = "linux")]
-            {
-                let mut bytes = std::mem::take(&mut self.slot.lock().unwrap().spare);
-                bytes.clear();
-                bytes.extend_from_slice(frame.surface().pixels());
-                let image = RgbaImage::from_raw(frame.width(), frame.height(), bytes)
-                    .context("Invalid shared preview dimensions")?;
-                let revision = frame.revision;
-                drop(frame);
-                self.push(Update::Pixels(image, revision));
-            }
+            self.shared_pixels(frame)?;
             #[cfg(not(target_os = "linux"))]
-            {
-                let frame = Arc::new(frame);
-                leases.push(frame.clone());
-                self.push(Update::Gpu(frame));
-            }
+            self.push(Update::Gpu(frame));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared_pixels(&self, frame: Arc<SharedFrame>) -> Result<()> {
+        let mut bytes = std::mem::take(&mut self.slot.lock().unwrap().spare);
+        bytes.clear();
+        bytes.extend_from_slice(frame.surface().pixels());
+        let image = RgbaImage::from_raw(frame.width(), frame.height(), bytes)
+            .context("Invalid shared preview dimensions")?;
+        self.push(Update::Pixels(image, frame.revision, Some(frame)));
         Ok(())
     }
 
@@ -471,7 +479,7 @@ impl Inbox {
                     snapshot.width,
                     snapshot.height,
                 )?;
-                self.push(Update::Pixels(image, None));
+                self.push(Update::Pixels(image, None, None));
                 *received = true;
             } else {
                 let reply = client.call::<Frame>(Method::Frame(FrameParams {
@@ -495,7 +503,7 @@ impl Inbox {
                             frame.height,
                         )?;
                         after = Some(frame.seq);
-                        self.push(Update::Pixels(image, frame.revision));
+                        self.push(Update::Pixels(image, frame.revision, None));
                         *received = true;
                     }
                     // A still source need not send another frame.
@@ -571,4 +579,56 @@ fn decode(data: &str, format: ImageFormat, width: u32, height: u32) -> Result<Rg
         "Incorrect preview dimensions"
     );
     Ok(image)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<()> {
+    use isocast_client::shared::{LocalRing, Surface};
+
+    let ring = LocalRing::new(vec![Surface::rgba(2, 2)?, Surface::rgba(2, 2)?])?;
+    let inbox = Arc::new(Inbox::default());
+    inbox.slot.lock().unwrap().want = Some(Want::default());
+    let mut feeds = Feeds::default();
+    feeds.feeds.insert(
+        "program".into(),
+        Feed {
+            mark: 1,
+            want: Want::default(),
+            inbox: inbox.clone(),
+            shared: None,
+            pixels: None,
+            revision: None,
+            error: None,
+            rejected: Cell::new(None),
+        },
+    );
+    let receive = |color: [u8; 4], revision| -> Result<u32> {
+        let slot = ring.take()?.expect("one free slot");
+        ring.surfaces()[slot as usize].write(&color.repeat(4), 8, false)?;
+        inbox.shared_pixels(Arc::new(ring.frame(slot, revision, Some(revision))))?;
+        Ok(slot)
+    };
+    let private = receive([255, 0, 0, 255], 1)?;
+    assert!(feeds.poll());
+    assert!(feeds.has_picture("program"));
+    feeds.drawn();
+    assert_eq!(feeds.revision("program"), Some(1));
+    // The receiver is running; the window has stopped drawing.
+    let covered = receive([0, 0, 255, 255], 2)?;
+    assert_ne!(private, covered, "reused the displayed private slot");
+    assert_eq!(ring.take()?, None);
+    assert_eq!(feeds.revision("program"), Some(1));
+    assert!(feeds.poll());
+    assert_eq!(feeds.revision("program"), Some(2));
+    assert_eq!(ring.take()?, None, "poll is not presentation");
+    feeds.drawn();
+    assert_eq!(ring.take()?, Some(private));
+    inbox.push(Update::Lost("stream ended".into()));
+    assert!(feeds.poll());
+    assert!(!feeds.has_picture("program"));
+    assert_eq!(ring.take()?, None, "the blank has not drawn yet");
+    feeds.drawn();
+    assert_eq!(ring.take()?, Some(covered));
+    Ok(())
 }

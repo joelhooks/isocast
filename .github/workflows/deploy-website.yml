@@ -1,0 +1,95 @@
+name: Deploy website
+
+# Deploys website/public/ to isocast.com and www.isocast.com (Worker: isocast-site)
+# on anomaly-production using a short-lived Cloudflare token minted per run via
+# anomalyco/secrets (role github/isocast-production). No stored Cloudflare token.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/deploy-website.yml"
+      - ".github/release/cloudflare-token.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-website-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'anomalyco/isocast' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://isocast.com
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
+      CI: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /website
+            /.github/release/cloudflare-token.sh
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      # Install pinned deploy tooling and validate asset packaging before minting any token.
+      - name: Install and check website build
+        working-directory: website
+        run: |
+          npm ci
+          npx cf deploy --dry-run
+
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/isocast-production
+          role-session-name: isocast-website-deploy-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+
+      - name: Mint Cloudflare deploy token
+        id: cloudflare-token
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: bash .github/release/cloudflare-token.sh
+
+      - name: Deploy isocast-site
+        working-directory: website
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare-token.outputs.token }}
+        run: npx cf deploy
+
+      # Smoke-test without holding any token.
+      - name: Smoke-test live site
+        run: |
+          set -euo pipefail
+          sleep 5
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://isocast.com/)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://isocast.com/nope)" = "404"
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://isocast.com/llms.txt)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://isocast.com/img/og-0.0.11.jpg)" = "200"
+          curl -sI -H 'Accept-Encoding: br' https://isocast.com/app_bg.wasm | tee wasm-headers.txt
+          grep -qi '^content-type: application/wasm' wasm-headers.txt
+          curl -s -o /dev/null -H 'Accept-Encoding: br' -w 'WASM wire bytes (br): %{size_download}\n' https://isocast.com/app_bg.wasm

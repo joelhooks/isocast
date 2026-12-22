@@ -1997,7 +1997,10 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             if !recording(&ctx.status()?) {
                 return Err(output_state(false));
             }
-            ctx.act(Method::Marker { label })?;
+            ctx.act(Method::Marker {
+                label,
+                back_seconds: None,
+            })?;
             Ok(Value::Null)
         }
 

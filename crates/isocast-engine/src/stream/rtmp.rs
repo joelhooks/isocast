@@ -540,6 +540,7 @@ impl Connection {
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.transport
             .write_all(bytes)
+            .and_then(|()| self.transport.flush())
             .context("lost the connection (sending)")?;
         self.bytes_sent += bytes.len() as u64;
         Ok(())

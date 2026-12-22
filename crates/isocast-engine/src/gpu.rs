@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use parking_lot::{Condvar, Mutex};
+pub use wgpu::Texture;
 
 use crate::render::{TexelKind, Texels};
 

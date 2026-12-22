@@ -1,11 +1,14 @@
 //! Desktop shell for the same isocastd API as the CLI and the other desktop client.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod alerts;
 mod app;
 mod canvas;
 mod client;
 mod compositor;
 mod controls;
+mod cover;
+mod cues;
 #[cfg(test)]
 mod desk;
 mod desktop;
@@ -24,6 +27,7 @@ mod properties;
 mod remote;
 mod scenes;
 mod settings;
+mod shows;
 mod sources;
 #[allow(dead_code, unused_imports)]
 #[path = "../../isocast-ui/src/update.rs"]
@@ -194,6 +198,10 @@ fn main() -> Result<()> {
                 QuitResponse::Defer
             }
         });
+    #[cfg(target_os = "linux")]
+    {
+        window = window.on_frame_drawn(|rt| rt.state.feeds.drawn());
+    }
     if projector.is_none() {
         window = desktop::menus(window);
     } else {

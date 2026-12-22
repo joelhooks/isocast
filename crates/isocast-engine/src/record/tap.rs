@@ -37,6 +37,7 @@ impl<F> Output<F> {
         &self,
         frame: &F,
         pts: crate::Time,
+        cover: u64,
         retain: fn(&F, crate::FrameUse) -> Option<F>,
     ) -> Result<(), TrySendError<Packet<F>>> {
         let usage = if self.is_recording() {
@@ -52,7 +53,7 @@ impl<F> Output<F> {
             kept = retain(frame, usage);
         }
         match kept {
-            Some(frame) => self.try_send(Packet::Video { frame, pts }),
+            Some(frame) => self.try_send(Packet::Video { frame, pts, cover }),
             None => Err(TrySendError::Full(Packet::Skipped { pts })),
         }
     }

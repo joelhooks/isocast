@@ -311,7 +311,7 @@ impl Timeline {
 
     /// Since when source `id` has been on air, if it is; with no program,
     /// since the start.
-    fn on_air_since(&self, id: &str) -> Option<Time> {
+    pub(crate) fn on_air_since(&self, id: &str) -> Option<Time> {
         match self.on_air.lock().as_ref() {
             Some(on_air) => on_air.get(id).map(|(since, _)| *since),
             None => self.start(),
@@ -322,6 +322,8 @@ impl Timeline {
 /// The latest frames from a source, for frame clocks to choose from.
 pub(crate) struct FrameSlot<F> {
     frames: Mutex<VecDeque<(F, Time)>>,
+    pub(crate) cover: Option<Arc<crate::cover::Cover>>,
+    generation: AtomicU64,
     /// First delivered picture of this capture instance (not its open time).
     pub(crate) first_picture: OnceLock<Time>,
     /// Media's decoded next pictures. Timed readers can select them without
@@ -332,6 +334,11 @@ pub(crate) struct FrameSlot<F> {
     /// Signalled when a frame arrives.
     arrived: Condvar,
     stopped: Mutex<Option<String>>,
+    /// Some only for an actual screen/window/application capture, even
+    /// while an ISO pins it across an edit. A compiled scene may outlive
+    /// its capture. Running alone says nothing about the pixels' freshness.
+    pub(crate) screen_running: Option<AtomicBool>,
+    screen_time_confirmed: fn(&F) -> bool,
     pub(crate) screen_edge: OnceLock<Mutex<ScreenEdge>>,
     /// Frames received since the timeline started.
     pub(crate) captured: AtomicU64,
@@ -365,11 +372,15 @@ impl<F: Clone> FrameSlot<F> {
     pub(crate) fn with_capacity(timeline: Arc<Timeline>, capacity: usize) -> Self {
         Self {
             frames: Mutex::new(VecDeque::with_capacity(capacity)),
+            cover: None,
+            generation: AtomicU64::new(u64::MAX),
             first_picture: OnceLock::new(),
             ahead: None,
             capacity: capacity.max(1),
             arrived: Condvar::new(),
             stopped: Mutex::new(None),
+            screen_running: None,
+            screen_time_confirmed: |_| true,
             screen_edge: OnceLock::new(),
             captured: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
@@ -378,7 +389,26 @@ impl<F: Clone> FrameSlot<F> {
         }
     }
 
+    /// Program slots contain exactly one picture. Its generation is
+    /// published under the same frames lock as its pixels. Recording
+    /// routes are independent: they still receive every completed tick.
+    pub(crate) fn program(timeline: Arc<Timeline>, cover: &Arc<crate::cover::Cover>) -> Self {
+        let mut slot = Self::with_capacity(timeline, 1);
+        slot.cover = Some(cover.clone());
+        slot
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.cover
+            .as_ref()
+            .is_none_or(|gate| gate.times() == self.generation.load(Ordering::SeqCst))
+    }
+
     pub(crate) fn push(&self, frame: F, at: Time) {
+        self.push_program(frame, at, 0);
+    }
+
+    pub(crate) fn push_program(&self, frame: F, at: Time, generation: u64) {
         self.first_picture.get_or_init(|| at);
         self.delivered.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
@@ -396,6 +426,12 @@ impl<F: Clone> FrameSlot<F> {
             self.captured.fetch_add(1, Ordering::Relaxed);
         }
         let mut frames = self.frames.lock();
+        if let Some(gate) = &self.cover {
+            if generation != gate.times() {
+                return;
+            }
+            self.generation.store(generation, Ordering::SeqCst);
+        }
         while frames.len() >= self.capacity {
             frames.pop_front();
         }
@@ -422,19 +458,19 @@ impl<F: Clone> FrameSlot<F> {
         let mut frames = self.frames.lock();
         self.arrived.wait_while_for(
             &mut frames,
-            |frames| frames.back().is_none_or(|(_, at)| *at < from),
+            |frames| !self.current() || frames.back().is_none_or(|(_, at)| *at < from),
             timeout,
         );
-        frames.back().filter(|(_, at)| *at >= from).cloned()
+        frames
+            .back()
+            .filter(|(_, at)| *at >= from && self.current())
+            .cloned()
     }
 
     /// The newest frame and when it was captured, waiting up to `timeout`
     /// for one if the slot is empty; leaves it for the frame clock.
     pub(crate) fn wait_any(&self, timeout: Duration) -> Option<(F, Time)> {
-        let mut frames = self.frames.lock();
-        self.arrived
-            .wait_while_for(&mut frames, |frames| frames.is_empty(), timeout);
-        frames.back().cloned()
+        self.wait_from(Time::from_nanos(i64::MIN), timeout)
     }
 
     /// The newest frame captured no later than `limit`. Other readers may
@@ -494,6 +530,7 @@ impl<F: Clone> FrameSlot<F> {
         // of a pending picture must not leave either store selectable.
         let mut ahead = self.ahead.as_ref().map(|ahead| ahead.lock());
         let mut frames = self.frames.lock();
+        self.generation.store(u64::MAX, Ordering::SeqCst);
         frames.clear();
         if let Some(ahead) = ahead.as_mut() {
             ahead.clear();
@@ -516,12 +553,66 @@ impl<F: Clone> FrameSlot<F> {
     /// The newest frame and when it was captured, leaving it for the frame
     /// clock.
     pub(crate) fn newest_timed(&self) -> Option<(F, Time)> {
-        self.frames.lock().back().cloned()
+        self.frames
+            .lock()
+            .back()
+            .filter(|_| self.current())
+            .cloned()
+    }
+
+    /// A composited input (`limit`) or direct camera input (newest).
+    /// MAX leaves staged and named previews available while covered.
+    /// A screen may have changed just before Off. Require actual pixels
+    /// captured since then, even if the next sample takes minutes.
+    pub(crate) fn viewer_frame(&self, limit: Option<Time>, from: Time) -> Option<(F, Time)> {
+        if self.screen_running.is_none() || from == Time::MAX || from.as_nanos() == i64::MIN {
+            return match limit {
+                Some(limit) => self.peek_until_timed(limit),
+                None => self.newest_timed(),
+            };
+        }
+        let frames = self.frames.lock();
+        if self.inactive_screen() {
+            return None;
+        }
+        self.screen_picture(&frames, from, limit.unwrap_or(Time::MAX))
+            .cloned()
+    }
+
+    fn screen_picture<'a>(
+        &self,
+        frames: &'a VecDeque<(F, Time)>,
+        from: Time,
+        limit: Time,
+    ) -> Option<&'a (F, Time)> {
+        frames
+            .iter()
+            .rev()
+            .find(|(frame, at)| (from..=limit).contains(at) && (self.screen_time_confirmed)(frame))
+    }
+
+    pub(crate) fn inactive_screen(&self) -> bool {
+        self.screen_running
+            .as_ref()
+            .is_some_and(|running| !running.load(Ordering::Acquire))
+    }
+
+    /// A frame already queued for a later tick cannot fill this draw.
+    /// On contention keep drawing the cover, never wait on a producer.
+    pub(crate) fn waiting_for_screen(&self, from: Time, limit: Time) -> bool {
+        self.screen_running.is_some()
+            && from != Time::MAX
+            && from.as_nanos() != i64::MIN
+            && (self.inactive_screen()
+                || self
+                    .frames
+                    .try_lock()
+                    .is_none_or(|frames| self.screen_picture(&frames, from, limit).is_none()))
     }
 
     /// The newest frame, leaving it for the frame clock.
     pub(crate) fn newest(&self) -> Option<F> {
-        self.frames.lock().back().map(|(frame, _)| frame.clone())
+        self.newest_timed().map(|(frame, _)| frame)
     }
 
     pub(crate) fn has_frame(&self) -> bool {
@@ -533,7 +624,20 @@ impl<F: Clone> FrameSlot<F> {
     }
 
     pub(crate) fn stop(&self, reason: String) {
-        self.stopped.lock().get_or_insert(reason);
+        let mut stopped = self.stopped.lock();
+        if let Some(running) = &self.screen_running {
+            running.store(false, Ordering::Release);
+        }
+        stopped.get_or_insert(reason);
+    }
+
+    /// Housekeeping already takes state before stopped. Serialize with
+    /// stop so an unpause cannot revive a failed capture. Draws only load.
+    pub(crate) fn set_screen_paused(&self, paused: bool) {
+        if let Some(running) = &self.screen_running {
+            let stopped = self.stopped.lock();
+            running.store(!paused && stopped.is_none(), Ordering::Release);
+        }
     }
 
     pub(crate) fn stopped(&self) -> Option<String> {
@@ -574,6 +678,16 @@ pub(crate) struct Video<F> {
     pub(crate) fps: u32,
 }
 
+impl<F> Drop for Video<F> {
+    fn drop(&mut self) {
+        // Reopening replaces the video before the compositor necessarily
+        // adopts the new slots. Do not revive the retired slot.
+        if let Some(running) = &self.slot.screen_running {
+            running.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct Audio {
     pub(crate) feed: Arc<AudioFeed>,
     pub(crate) chunks: AudioChunks,
@@ -593,6 +707,8 @@ pub(crate) struct Opened<P: Platform> {
 enum Running<P: Platform> {
     Capture {
         _capture: P::Capture,
+        /// Request at most once per uncover, across all canvases.
+        requested_after: Option<Time>,
         /// A camera's metadata reader, from [`Platform::camera_metadata`].
         camera: Option<CameraMetadataReader>,
         /// Releases this source's claimed physical camera/microphone id when
@@ -628,6 +744,23 @@ enum Running<P: Platform> {
 }
 
 impl<P: Platform> Opened<P> {
+    pub(crate) fn refresh_screen(&mut self, platform: &P, slot: &FrameSlot<P::Frame>, from: Time) {
+        if let Running::Capture {
+            _capture,
+            requested_after,
+            ..
+        } = &mut self._running
+            && slot.screen_running.is_some()
+            && !slot.inactive_screen()
+            && *requested_after != Some(from)
+        {
+            *requested_after = Some(from);
+            if slot.waiting_for_screen(from, Time::MAX) {
+                platform.request_screen_frame(_capture);
+            }
+        }
+    }
+
     pub(crate) fn paused(&self) -> bool {
         matches!(&self._running, Running::Capture { _capture, .. } if P::capture_paused(_capture))
     }
@@ -1386,7 +1519,11 @@ fn screen<P: Platform>(
     target: ScreenTarget<'_>,
     cursor: bool,
 ) -> Result<Opened<P>> {
-    let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    let slot = Arc::new(FrameSlot {
+        screen_running: Some(AtomicBool::new(true)),
+        screen_time_confirmed: P::screen_time_confirmed,
+        ..FrameSlot::new(timeline.clone())
+    });
     // Its depth follows its ISO file (`IsoRecording::captures_ten_bit`).
     let ten_bit = setup.recording.iso.captures_ten_bit(source);
     // Screens have no frame rate of their own; they follow the canvas.
@@ -1554,6 +1691,7 @@ fn captured_video<P: Platform>(
         warning: None,
         _running: Running::Capture {
             _capture: capture,
+            requested_after: None,
             camera,
             _claim: None,
             default_microphone: None,
@@ -1577,6 +1715,7 @@ fn captured_audio<P: Platform>(
         warning: None,
         _running: Running::Capture {
             _capture: capture,
+            requested_after: None,
             camera: None,
             _claim: None,
             default_microphone: None,
@@ -2940,6 +3079,102 @@ mod tests {
         timeline.track_on_air();
         timeline.set_on_air(CanvasId::Main, ["other"], Time::from_nanos(1));
         timeline
+    }
+
+    #[test]
+    fn uncover_holds_the_whole_scene_until_the_screen_is_current() {
+        let screen = FrameSlot {
+            screen_running: Some(AtomicBool::new(true)),
+            screen_time_confirmed: |frame| *frame != "undated",
+            ..FrameSlot::new(started_timeline())
+        };
+        let card = FrameSlot::new(started_timeline());
+        let at = |ms: i64| Time::from_nanos(ms * 1_000_000);
+        let cover = crate::cover::Cover::default();
+        card.push("still", at(1));
+        cover.on(at(10), true);
+        screen.push("private", at(20));
+        cover.off(at(30));
+        let from = cover.until();
+        assert!(!card.waiting_for_screen(from, at(31)));
+        assert_eq!(card.viewer_frame(Some(at(31)), from).unwrap().0, "still");
+        // A window closed just before Off. At one capture per second the
+        // slot is still running and still shows it 600 ms later.
+        for elapsed in [0, 499, 500, 600, 900, 60_000] {
+            let limit = at(30 + elapsed + 16);
+            assert_eq!(screen.viewer_frame(Some(limit), from), None, "{elapsed} ms");
+            assert_eq!(screen.viewer_frame(None, from), None, "direct camera");
+            assert!(screen.waiting_for_screen(from, limit));
+        }
+        // A capture that really is still can deliver an identical picture.
+        screen.push("private", at(60_032));
+        assert!(!screen.waiting_for_screen(from, at(60_033)));
+        assert_eq!(
+            screen.viewer_frame(None, from),
+            Some(("private", at(60_032)))
+        );
+        // A second uncover gets its own wait. Don't switch to a scene
+        // with a hole just because a later tick's frame is in the queue.
+        cover.on(at(61_000), true);
+        screen.push("private", at(61_010));
+        cover.off(at(61_100));
+        let from = cover.until();
+        assert_eq!(screen.newest(), Some("private"), "raw ISO");
+        // A response to a previous refresh can arrive after another Off.
+        screen.push("late", at(61_030));
+        screen.push("undated", at(61_110));
+        assert_eq!(
+            screen.newest(),
+            Some("undated"),
+            "ISO keeps estimated times"
+        );
+        assert!(screen.waiting_for_screen(from, at(61_200)));
+        assert_eq!(screen.viewer_frame(None, from), None);
+        screen.push("fresh", at(61_120));
+        assert!(screen.waiting_for_screen(from, at(61_116)));
+        assert_eq!(screen.viewer_frame(Some(at(61_116)), from), None);
+        let tick = at(61_120);
+        assert!(!screen.waiting_for_screen(from, tick));
+        assert_eq!(screen.viewer_frame(Some(tick), from).unwrap().0, "fresh");
+        assert_eq!(screen.viewer_frame(None, from).unwrap().0, "fresh");
+        // Even on a late draw, wait for the replacement's presentation
+        // window. Never draw the private frame behind it.
+        let from = at(62_000);
+        screen.push("replacement", at(62_520));
+        assert!(screen.waiting_for_screen(from, at(62_516)));
+        assert_eq!(screen.viewer_frame(Some(at(62_516)), from), None);
+        assert_eq!(screen.viewer_frame(None, from).unwrap().0, "replacement");
+    }
+
+    #[test]
+    fn uncover_never_falls_back_to_a_failed_paused_or_retired_screen() {
+        let from = Time::from_nanos(100);
+        let tick = from + Duration::from_secs(2);
+        for state in ["failed", "paused", "reopening"] {
+            let slot = Arc::new(FrameSlot {
+                screen_running: Some(AtomicBool::new(true)),
+                ..FrameSlot::new(started_timeline())
+            });
+            let video = Video {
+                slot: slot.clone(),
+                width: 32,
+                height: 32,
+                fps: 30,
+            };
+            slot.push("last", Time::from_nanos(50));
+            match state {
+                "failed" => {
+                    slot.stop("lost capture".into());
+                    slot.set_screen_paused(false);
+                }
+                "paused" => slot.set_screen_paused(true),
+                _ => drop(video),
+            }
+            assert!(slot.waiting_for_screen(from, tick));
+            assert_eq!(slot.viewer_frame(Some(tick), from), None, "{state}");
+            assert_eq!(slot.viewer_frame(None, from), None, "{state}");
+            assert_eq!(slot.newest(), Some("last"), "raw ISO");
+        }
     }
 
     #[test]

@@ -1,0 +1,339 @@
+// The renderer's pipelines compiled off the browser's GPU thread before the renderer is made.
+// Pass 1 (`divert` / `settle`): while diverted, `device.createRenderPipeline` starts
+// `createRenderPipelineAsync` with the same descriptor and answers immediately with a tiny
+// stand-in while recording the `GPUBindGroupLayout`s, `GPUPipelineLayout`s, and `GPUShaderModule`s
+// created for it.
+// Pass 2 (`beginReplay` / `endReplay`): once every async pipeline resolves, the Pass-2
+// `Renderer::try_new` receives the exact `GPUShaderModule`s, layouts, and async-compiled
+// `GPURenderPipeline`s from Pass 1, populating `DevicePipelineCache` (for shared-device islands
+// and format switches) and returning that live `Renderer` directly into `ReadyGpu` so `gpu_side`
+// skips a 3rd `Renderer::try_new` with zero duplicate WGSL->MSL compilation on Safari/WebKit and
+// zero GPU-thread stall on Dawn/wgpu. Any replay miss sets `replayMissed` and returns the stand-in
+// without invoking synchronous `createRenderPipeline`, so `pipelines::warm` evicts/aborts rather
+// than caching or returning an unvalidated pipeline.
+
+const HOOKED_METHODS = [
+    'createBindGroupLayout',
+    'createPipelineLayout',
+    'createShaderModule',
+    'createRenderPipeline',
+];
+
+const shaderCodes = new WeakMap();
+const bglKeys = new WeakMap();
+const layoutKeys = new WeakMap();
+
+function safeJson(value) {
+    try {
+        return JSON.stringify(value);
+    } catch {
+        return null;
+    }
+}
+
+function bglKeyOf(descriptor) {
+    return safeJson(descriptor ?? null);
+}
+
+function layoutDescriptorKey(descriptor) {
+    if (!descriptor) return 'auto';
+    if (typeof descriptor === 'string') return descriptor;
+    const groups = descriptor.bindGroupLayouts;
+    if (!Array.isArray(groups)) return null;
+    const mapped = [];
+    for (let i = 0; i < groups.length; i++) {
+        const g = groups[i];
+        if (g == null) {
+            mapped.push('null');
+        } else {
+            const k = bglKeys.get(g);
+            if (k === undefined) return null;
+            mapped.push(k);
+        }
+    }
+    return `${descriptor.label ?? ''}|[${mapped.join(',')}]`;
+}
+
+function layoutKeyOf(layout) {
+    if (layout == null || layout === 'auto') return 'auto';
+    const k = layoutKeys.get(layout);
+    return k === undefined ? null : k;
+}
+
+function moduleCodeOf(mod) {
+    if (mod == null) return '';
+    const code = shaderCodes.get(mod);
+    return code === undefined ? null : code;
+}
+
+function pipelineSignature(descriptor) {
+    const v = descriptor?.vertex;
+    const f = descriptor?.fragment;
+    return safeJson({
+        label: descriptor?.label ?? null,
+        vEntry: v?.entryPoint ?? null,
+        vConstants: v?.constants ?? null,
+        vBuffers: v?.buffers ?? null,
+        fEntry: f?.entryPoint ?? null,
+        fConstants: f?.constants ?? null,
+        fTargets: f?.targets ?? null,
+        primitive: descriptor?.primitive ?? null,
+        multisample: descriptor?.multisample ?? null,
+        depthStencil: descriptor?.depthStencil ?? null,
+    });
+}
+
+function pipelineKeyOf(descriptor) {
+    const sig = pipelineSignature(descriptor);
+    const layoutKey = layoutKeyOf(descriptor?.layout);
+    const vCode = moduleCodeOf(descriptor?.vertex?.module);
+    const fCode = moduleCodeOf(descriptor?.fragment?.module);
+    if (sig === null || layoutKey === null || vCode === null || fCode === null) {
+        return null;
+    }
+    return { sig, layoutKey, vCode, fCode };
+}
+
+function keysEqual(a, b) {
+    return a !== null
+        && b !== null
+        && a.sig === b.sig
+        && a.layoutKey === b.layoutKey
+        && a.vCode === b.vCode
+        && a.fCode === b.fCode;
+}
+
+function saveOwnDescriptors(device) {
+    const saved = new Map();
+    if (!device) return saved;
+    for (const name of HOOKED_METHODS) {
+        saved.set(name, Object.getOwnPropertyDescriptor(device, name));
+    }
+    return saved;
+}
+
+function restoreDevice(device, saved) {
+    if (!device) return;
+    if (!saved) {
+        for (const name of HOOKED_METHODS) {
+            delete device[name];
+        }
+        return;
+    }
+    for (const [name, desc] of saved) {
+        if (desc === undefined) {
+            delete device[name];
+        } else {
+            Object.defineProperty(device, name, desc);
+        }
+    }
+}
+
+// Whether this browser's WebGPU can be probed early after the first CPU frame because it
+// advertises `navigator.gpu.requestAdapter` and `createRenderPipelineAsync`. Only governs the
+// async WebGPU probe: if `requestAdapter` later returns no adapter, the Rust startup machine
+// still waits for a quiet window before starting synchronous WebGL2 setup.
+export function compilesAsync() {
+    return typeof globalThis.navigator?.gpu?.requestAdapter === 'function'
+        && typeof globalThis.GPUDevice?.prototype?.createRenderPipelineAsync === 'function';
+}
+
+// Whether `device` compiles pipelines asynchronously.
+export function canDivert(device) {
+    return typeof device?.createRenderPipelineAsync === 'function';
+}
+
+// Starts diverting `device`'s createRenderPipeline (and recording shader modules and layouts for
+// replay into `DevicePipelineCache`); `settle` ends the diversion and restores original descriptors.
+export function divert(device) {
+    const saved = saveOwnDescriptors(device);
+    const proto = globalThis.GPUDevice?.prototype;
+    const origBgl = typeof device?.createBindGroupLayout === 'function'
+        ? device.createBindGroupLayout
+        : proto?.createBindGroupLayout;
+    const origLayout = typeof device?.createPipelineLayout === 'function'
+        ? device.createPipelineLayout
+        : proto?.createPipelineLayout;
+    const origShader = typeof device?.createShaderModule === 'function'
+        ? device.createShaderModule
+        : proto?.createShaderModule;
+    const origPipe = typeof device?.createRenderPipeline === 'function'
+        ? device.createRenderPipeline
+        : proto?.createRenderPipeline;
+
+    const state = {
+        device,
+        saved,
+        replaySaved: null,
+        origBgl,
+        origLayout,
+        origShader,
+        origPipe,
+        standIn: null,
+        started: [],
+        entries: [],
+        modules: new Map(),
+        bgls: new Map(),
+        layouts: new Map(),
+        replayMissed: false,
+    };
+
+    if (typeof origBgl === 'function') {
+        device.createBindGroupLayout = (descriptor) => {
+            const bgl = origBgl.call(device, descriptor);
+            const key = bglKeyOf(descriptor);
+            if (key !== null && bgl && typeof bgl === 'object') {
+                bglKeys.set(bgl, key);
+                state.bgls.set(key, bgl);
+            }
+            return bgl;
+        };
+    }
+    if (typeof origLayout === 'function') {
+        device.createPipelineLayout = (descriptor) => {
+            const layout = origLayout.call(device, descriptor);
+            const key = layoutDescriptorKey(descriptor);
+            if (key !== null && layout && typeof layout === 'object') {
+                layoutKeys.set(layout, key);
+                state.layouts.set(key, layout);
+            }
+            return layout;
+        };
+    }
+    if (typeof origShader === 'function') {
+        device.createShaderModule = (descriptor) => {
+            const mod = origShader.call(device, descriptor);
+            if (typeof descriptor?.code === 'string' && mod && typeof mod === 'object') {
+                shaderCodes.set(mod, descriptor.code);
+                state.modules.set(descriptor.code, mod);
+            }
+            return mod;
+        };
+    }
+    device.createRenderPipeline = (descriptor) => {
+        state.entries.push(pipelineKeyOf(descriptor));
+        state.started.push(device.createRenderPipelineAsync(descriptor).catch(() => null));
+        state.standIn ??= origPipe.call(device, standInDescriptor(device, origShader));
+        return state.standIn;
+    };
+    return state;
+}
+
+// Ends the diversion synchronously (restoring original own property descriptors) and resolves to
+// the async-compiled pipelines once all finish.
+export function settle(diverted) {
+    if (diverted) {
+        restoreDevice(diverted.device, diverted.saved);
+        diverted.saved = null;
+    }
+    return Promise.all(diverted.started);
+}
+
+// Installs temporary replay hooks on `diverted.device` so a follow-up `Renderer::try_new`
+// populates `DevicePipelineCache` with the exact `GPUShaderModule`s, layouts, and async-compiled
+// `GPURenderPipeline`s produced by `divert`/`settle`. Returns `false` (leaving `device` untouched)
+// when no pipelines were recorded or any async compilation failed (`null`), so the real renderer
+// runs validated creation and surfaces any browser error scope cleanly.
+//
+// If an unexpected descriptor misses during replay, `createRenderPipeline` NEVER invokes an
+// unchecked synchronous compile; instead it sets `diverted.replayMissed = true` and returns the
+// stand-in so `pipelines::warm` discards/evicts instead of caching an unvalidated pipeline.
+export function beginReplay(diverted, pipelines) {
+    const device = diverted?.device;
+    if (!device || !Array.isArray(pipelines) || pipelines.length === 0) return false;
+    if (pipelines.length !== diverted.entries.length) return false;
+    for (let i = 0; i < pipelines.length; i++) {
+        if (!pipelines[i] || !diverted.entries[i]) return false;
+    }
+
+    diverted.replayMissed = false;
+    diverted.replaySaved = saveOwnDescriptors(device);
+    const { origBgl, origLayout, origShader, origPipe } = diverted;
+
+    if (typeof origBgl === 'function') {
+        device.createBindGroupLayout = (descriptor) => {
+            const key = bglKeyOf(descriptor);
+            if (key !== null && diverted.bgls.has(key)) {
+                return diverted.bgls.get(key);
+            }
+            const bgl = origBgl.call(device, descriptor);
+            if (key !== null && bgl && typeof bgl === 'object') {
+                bglKeys.set(bgl, key);
+            }
+            return bgl;
+        };
+    }
+    if (typeof origLayout === 'function') {
+        device.createPipelineLayout = (descriptor) => {
+            const key = layoutDescriptorKey(descriptor);
+            if (key !== null && diverted.layouts.has(key)) {
+                return diverted.layouts.get(key);
+            }
+            const layout = origLayout.call(device, descriptor);
+            if (key !== null && layout && typeof layout === 'object') {
+                layoutKeys.set(layout, key);
+            }
+            return layout;
+        };
+    }
+    if (typeof origShader === 'function') {
+        device.createShaderModule = (descriptor) => {
+            if (typeof descriptor?.code === 'string' && diverted.modules.has(descriptor.code)) {
+                return diverted.modules.get(descriptor.code);
+            }
+            const mod = origShader.call(device, descriptor);
+            if (typeof descriptor?.code === 'string' && mod && typeof mod === 'object') {
+                shaderCodes.set(mod, descriptor.code);
+            }
+            return mod;
+        };
+    }
+    device.createRenderPipeline = (descriptor) => {
+        const key = pipelineKeyOf(descriptor);
+        if (key !== null) {
+            for (let i = 0; i < diverted.entries.length; i++) {
+                if (keysEqual(diverted.entries[i], key)) {
+                    return pipelines[i];
+                }
+            }
+        }
+        diverted.replayMissed = true;
+        diverted.standIn ??= origPipe.call(device, standInDescriptor(device, origShader));
+        return diverted.standIn;
+    };
+    return true;
+}
+
+// Whether any `createRenderPipeline` call during Pass 2 replay missed the async-compiled set.
+export function replayMissed(diverted) {
+    return Boolean(diverted?.replayMissed);
+}
+
+// Restores all original own property descriptors saved by `beginReplay` (or `divert`) and clears
+// transient Pass-1 maps so only the returned live `Renderer` and `DevicePipelineCache` retain them.
+export function endReplay(diverted) {
+    if (!diverted) return;
+    if (diverted.replaySaved) {
+        restoreDevice(diverted.device, diverted.replaySaved);
+        diverted.replaySaved = null;
+    } else if (diverted.saved) {
+        restoreDevice(diverted.device, diverted.saved);
+        diverted.saved = null;
+    }
+    diverted.bgls?.clear();
+    diverted.layouts?.clear();
+    diverted.modules?.clear();
+    if (Array.isArray(diverted.entries)) diverted.entries.length = 0;
+    if (Array.isArray(diverted.started)) diverted.started.length = 0;
+    diverted.standIn = null;
+}
+
+function standInDescriptor(device, origShader) {
+    const createShader = typeof origShader === 'function'
+        ? origShader
+        : globalThis.GPUDevice.prototype.createShaderModule;
+    const module = createShader.call(device, {
+        code: '@vertex fn v() -> @builtin(position) vec4f { return vec4f(); } @fragment fn f() -> @location(0) vec4f { return vec4f(); }',
+    });
+    return { layout: 'auto', vertex: { module, entryPoint: 'v' }, fragment: { module, entryPoint: 'f', targets: [{ format: 'rgba8unorm' }] } };
+}

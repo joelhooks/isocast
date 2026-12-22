@@ -13,14 +13,17 @@
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use isocast_protocol::api::MonitorStatus;
 use isocast_protocol::{AudioSettings, Monitoring, PanLaw};
 use parking_lot::Mutex;
 
 use super::SessionControl;
-use crate::{Platform, SAMPLE_RATE};
+use crate::cover::{Cover, CoverOutput};
+use crate::{Platform, SAMPLE_RATE, Time};
 
 /// The margin a source starts with (5 ms), how much each gap adds, and the
 /// most it can grow to (100 ms).
@@ -44,6 +47,8 @@ pub(super) struct Monitor {
 }
 
 struct Renderer {
+    cover: Arc<Cover>,
+    output: CoverOutput,
     inputs: AtomicPtr<Inputs>,
     /// Even when idle, odd while rendering. A completed callback advances
     /// it so control threads can reclaim old input lists, even if another
@@ -118,6 +123,9 @@ impl Meter {
 
 /// One source's audio waiting to be played, in stereo after its gains.
 struct Buffer {
+    /// Only a microphone has a mute boundary. The producer may change
+    /// this stamp only on an empty ring, after the consumer drained it.
+    mute: Option<AtomicI64>,
     /// SPSC ring: pushes are serialized by Monitor::state, rendering by
     /// Renderer::epoch. Only the producer advances write; only the
     /// consumer advances read. Release/acquire keeps occupied slots from
@@ -133,8 +141,9 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new() -> Self {
+    fn new(microphone: bool) -> Self {
         Self {
+            mute: microphone.then(|| AtomicI64::new(i64::MIN)),
             frames: (0..CAPACITY).map(|_| AtomicU64::new(0)).collect(),
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -191,9 +200,16 @@ impl Buffer {
     }
 
     /// Mix this input, returning whether it ran short this time.
-    fn render(&self, out: &mut [f32], request: usize) -> bool {
+    fn render(&self, out: &mut [f32], request: usize, cover: &Cover) -> bool {
         let mut read = self.read.load(Ordering::Relaxed);
         let write = self.write.load(Ordering::Acquire);
+        if let Some(mute) = &self.mute
+            && (cover.is_muting() || mute.load(Ordering::Acquire) != cover.last_mute())
+        {
+            self.read.store(write, Ordering::Release);
+            self.waiting.store(true, Ordering::Relaxed);
+            return false;
+        }
         let mut available = write.wrapping_sub(read);
         let target = self.target(request);
         let waiting = self.waiting.load(Ordering::Relaxed);
@@ -230,11 +246,13 @@ impl Buffer {
 impl Monitor {
     /// A monitor playing through `device`, which opens once a source is
     /// heard.
-    pub(super) fn new(device: &str) -> Self {
+    pub(super) fn new(device: &str, cover: Arc<Cover>) -> Self {
         Self {
             device: device.to_string(),
             state: Mutex::default(),
             renderer: Arc::new(Renderer {
+                output: cover.output("the audio monitor", None),
+                cover,
                 inputs: AtomicPtr::new(ptr::null_mut()),
                 epoch: AtomicU64::new(0),
                 request: AtomicUsize::new(0),
@@ -326,17 +344,41 @@ impl Monitor {
 
     /// Queue `samples` of source `id` (interleaved, `channels` per frame),
     /// scaled by left and right `gains`.
-    fn push(&self, id: &str, samples: &[f32], channels: usize, gains: [f32; 2], mono: bool) {
+    fn push(
+        &self,
+        id: &str,
+        samples: &[f32],
+        channels: usize,
+        gains: [f32; 2],
+        mono: bool,
+        microphone: Option<Time>,
+    ) {
         let channels = channels.max(1);
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
         if !state.inputs.contains_key(id) {
-            state.inputs.insert(id.to_string(), Arc::new(Buffer::new()));
+            state
+                .inputs
+                .insert(id.to_string(), Arc::new(Buffer::new(microphone.is_some())));
             self.publish(&mut state);
         }
-        state.inputs[id].push(samples, channels, gains, mono);
+        let buffer = &state.inputs[id];
+        if let (Some(mute), Some(at)) = (&buffer.mute, microphone) {
+            let gate = &self.renderer.cover;
+            let generation = gate.last_mute();
+            if gate.mutes(at) {
+                return;
+            }
+            if mute.load(Ordering::Relaxed) != generation {
+                if buffer.len() != 0 {
+                    return; // Only the callback advances read.
+                }
+                mute.store(generation, Ordering::Release);
+            }
+        }
+        buffer.push(samples, channels, gains, mono);
         self.reclaim(&mut state);
     }
 
@@ -412,6 +454,11 @@ impl Renderer {
             return;
         }
         let _rendering = Rendering(&self.epoch);
+        let mute = self.cover.last_mute();
+        let generation = self.cover.times();
+        let Some(_write) = self.output.begin(generation) else {
+            return;
+        };
         let count = out.len() / 2;
         let request = self.request.load(Ordering::Relaxed).max(count);
         self.request.store(request, Ordering::Relaxed);
@@ -424,14 +471,14 @@ impl Renderer {
             // The epoch guard also serializes the rings' single consumer.
             let inputs = unsafe { &*inputs };
             for buffer in &inputs.buffers {
-                underruns += u64::from(buffer.render(out, request));
+                underruns += u64::from(buffer.render(out, request, &self.cover));
             }
         }
         self.meters[0].add_all(out.iter().step_by(2).copied());
         self.meters[1].add_all(out.iter().skip(1).step_by(2).copied());
         self.frames.fetch_add(count as u64, Ordering::SeqCst);
         self.underruns.fetch_add(underruns, Ordering::Relaxed);
-        if self.silent {
+        if self.silent || self.cover.last_mute() != mute {
             out.fill(0.0);
         }
     }
@@ -503,6 +550,7 @@ pub(super) struct Tap {
     /// control.
     settings: AudioSettings,
     law: PanLaw,
+    microphone: bool,
     heard: bool,
 }
 
@@ -513,6 +561,7 @@ impl Tap {
         channels: u32,
         settings: AudioSettings,
         law: PanLaw,
+        microphone: bool,
     ) -> Self {
         Self {
             monitor,
@@ -521,6 +570,7 @@ impl Tap {
             channels: channels as usize,
             settings,
             law,
+            microphone,
             heard: false,
         }
     }
@@ -531,6 +581,7 @@ impl Tap {
         platform: &P,
         control: Option<&SessionControl>,
         samples: &[f32],
+        captured: Time,
         on_air: impl FnOnce() -> bool,
     ) {
         if let Some(control) = control {
@@ -554,7 +605,14 @@ impl Tap {
                 );
             }
             let gains = self.settings.gains(self.law);
-            monitor.push(&self.id, samples, self.channels, gains, self.settings.mono);
+            monitor.push(
+                &self.id,
+                samples,
+                self.channels,
+                gains,
+                self.settings.mono,
+                self.microphone.then_some(captured),
+            );
             self.playing = Some(monitor);
         } else if self.heard {
             monitor.remove(&self.id);
@@ -618,9 +676,46 @@ mod tests {
     static ALLOCATOR: CountedHeap = CountedHeap;
 
     #[test]
+    fn cover_discards_buffered_mic_without_stopping_the_other_monitor() {
+        let gate = Arc::new(Cover::default());
+        let mut monitor = Monitor::new("default", gate.clone());
+        Arc::get_mut(&mut monitor.renderer).unwrap().silent = false;
+        let mut out = [0.0; 256];
+        let push = |id, sample, mic| {
+            for _ in 0..3 {
+                monitor.push(id, &[sample; 480], 1, [1.; 2], false, mic);
+            }
+        };
+        let at = Time::from_nanos;
+        push("mic", 0.5, Some(at(1)));
+        push("music", 0.25, None);
+        monitor.renderer.render(&mut out);
+        assert_eq!(out, [0.75; 256]);
+        gate.on(at(2), true);
+        let state = monitor.state.lock();
+        HEAP.with(|h| h.set(Some([0; 3])));
+        monitor.renderer.render(&mut out);
+        assert_eq!(HEAP.with(|h| h.take()), Some([0; 3]));
+        assert_eq!(out, [0.25; 256]);
+        assert_eq!(state.inputs["mic"].len(), 0);
+        drop(state);
+        gate.off(at(5));
+        push("mic", 0.75, Some(at(3)));
+        assert_eq!(monitor.state.lock().inputs["mic"].len(), 0);
+        push("mic", 0.5, Some(at(6)));
+        gate.on(at(7), true);
+        gate.off(at(8)); // No callback ran while muted.
+        monitor.renderer.render(&mut out);
+        assert_eq!(out, [0.25; 256]);
+        push("mic", 0.5, Some(at(9)));
+        monitor.renderer.render(&mut out);
+        assert_eq!(out, [0.75; 256]);
+    }
+
+    #[test]
     fn sources_play_once_they_have_enough_and_wait_again_after_a_gap() {
         // Heard, even when the tests run with ISOCAST_MONITOR_SILENT set.
-        let mut monitor = Monitor::new("default");
+        let mut monitor = Monitor::new("default", Arc::default());
         Arc::get_mut(&mut monitor.renderer).unwrap().silent = false;
         let mut out = vec![0.0; 2 * 128];
         // The device asks for 128 frames at a time; the source delivers
@@ -628,10 +723,10 @@ mod tests {
         monitor.renderer.render(&mut out);
         let target = 480 + 128 + FIRST_MARGIN;
         let chunk = vec![0.5; 480];
-        monitor.push("m", &chunk, 1, [1.0, 0.5], false);
+        monitor.push("m", &chunk, 1, [1.0, 0.5], false, None);
         monitor.renderer.render(&mut out);
         assert!(out.iter().all(|&s| s == 0.0), "not enough in hand yet");
-        monitor.push("m", &chunk, 1, [1.0, 0.5], false);
+        monitor.push("m", &chunk, 1, [1.0, 0.5], false, None);
         assert!(960 >= target);
         // This is the producer/status lock the old callback waited on.
         // Rendering and metering must finish even while it is held.
@@ -666,8 +761,8 @@ mod tests {
         // A stereo source explicitly downmixed: average before balancing,
         // so both the positive and negative channel contribute to playback.
         let stereo = [0.75, -0.25].repeat(480);
-        monitor.push("stereo", &stereo, 2, [1.0, 0.5], true);
-        monitor.push("stereo", &stereo, 2, [1.0, 0.5], true);
+        monitor.push("stereo", &stereo, 2, [1.0, 0.5], true, None);
+        monitor.push("stereo", &stereo, 2, [1.0, 0.5], true, None);
         // Start a fresh meter interval, then check atomic peak and RMS.
         monitor.renderer.levels(&mut monitor.state.lock());
         monitor.renderer.render(&mut out);
@@ -709,12 +804,12 @@ mod tests {
     #[test]
     fn audio_piling_up_is_dropped_down_to_what_is_needed() {
         // Heard, even when the tests run with ISOCAST_MONITOR_SILENT set.
-        let mut monitor = Monitor::new("default");
+        let mut monitor = Monitor::new("default", Arc::default());
         Arc::get_mut(&mut monitor.renderer).unwrap().silent = false;
         let mut out = vec![0.0; 2 * 512];
         monitor.renderer.render(&mut out);
         for _ in 0..1000 {
-            monitor.push("m", &[0.1; 960], 2, [1.0, 1.0], false);
+            monitor.push("m", &[0.1; 960], 2, [1.0, 1.0], false, None);
         }
         let state = monitor.state.lock();
         let buffer = &state.inputs["m"];
@@ -730,7 +825,7 @@ mod tests {
         // Overflow must not wedge this source: once the consumer makes
         // room, newly delivered audio is admitted and heard again.
         for _ in 0..2 {
-            monitor.push("m", &[0.2; 960], 2, [1.0, 1.0], false);
+            monitor.push("m", &[0.2; 960], 2, [1.0, 1.0], false, None);
         }
         for _ in 0..3 {
             monitor.renderer.render(&mut out);
@@ -742,7 +837,7 @@ mod tests {
         // and source churn run concurrently; none can lend an owning value
         // to the callback.
         monitor.remove("m");
-        monitor.push("m", &[], 2, [1.0; 2], false);
+        monitor.push("m", &[], 2, [1.0; 2], false, None);
         {
             let mut state = monitor.state.lock();
             state.opened = true;
@@ -794,9 +889,9 @@ mod tests {
                 for frame in samples.as_chunks_mut::<2>().0 {
                     *frame = [value, -value];
                 }
-                monitor.push("m", &samples, 2, [1.0; 2], false);
+                monitor.push("m", &samples, 2, [1.0; 2], false, None);
                 if i % 20 == 0 {
-                    monitor.push("other", &samples, 2, [1.0; 2], false);
+                    monitor.push("other", &samples, 2, [1.0; 2], false, None);
                     monitor.remove("other");
                 }
                 std::thread::yield_now();

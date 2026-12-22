@@ -153,7 +153,7 @@ pub(crate) fn metadata(meta: &Metadata, vod: bool) -> Vec<u8> {
 }
 
 /// Check the video slices themselves, not the provider's sync flag.
-pub(super) fn closed_idr(mut au: &[u8]) -> bool {
+pub(crate) fn closed_idr(mut au: &[u8]) -> bool {
     let mut found = false;
     while !au.is_empty() {
         let Some((n, rest)) = au.split_first_chunk::<4>() else {

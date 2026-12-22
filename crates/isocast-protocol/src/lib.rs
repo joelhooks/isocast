@@ -12,6 +12,8 @@ mod audio_filter;
 pub mod caller;
 pub mod change;
 mod content;
+pub mod cover;
+pub mod cues;
 pub mod data;
 pub mod developer;
 pub mod devices;
@@ -31,6 +33,7 @@ pub mod located;
 pub mod machine;
 pub mod manifest;
 mod mask;
+pub mod mic_watch;
 pub mod mp4_edits;
 pub mod nle;
 pub mod obs;
@@ -43,6 +46,7 @@ pub mod projector;
 pub mod remote;
 pub mod replay;
 pub mod roots;
+pub mod show_log;
 mod source;
 pub mod stream;
 pub mod template;
@@ -128,6 +132,10 @@ pub struct Setup {
         skip_serializing_if = "virtual_camera::VirtualCameraSettings::is_default"
     )]
     pub virtual_camera: virtual_camera::VirtualCameraSettings,
+    /// What viewers see and hear while the program is covered (`isocast
+    /// cover on`).
+    #[serde(default, skip_serializing_if = "cover::CoverSettings::is_default")]
+    pub cover: cover::CoverSettings,
     /// Developer mode: verbose logs and timing traces (the profile's).
     #[serde(
         default,
@@ -153,6 +161,12 @@ pub struct AudioSetup {
     /// part of a name from `isocast devices`.
     #[serde(default = "default_monitoring_device")]
     pub monitoring_device: String,
+    /// Live audio alerts (talking into a muted mic, dead mic, silent program).
+    #[serde(
+        default,
+        skip_serializing_if = "mic_watch::AudioAlertsSettings::is_default"
+    )]
+    pub alerts: mic_watch::AudioAlertsSettings,
 }
 
 fn default_monitoring_device() -> String {
@@ -164,6 +178,7 @@ impl Default for AudioSetup {
         Self {
             pan_law: PanLaw::default(),
             monitoring_device: default_monitoring_device(),
+            alerts: mic_watch::AudioAlertsSettings::default(),
         }
     }
 }
@@ -1129,23 +1144,40 @@ impl Scene {
     /// The video sources its visible items show, and those of the scenes
     /// they show, each once.
     pub fn video_sources<'a>(&'a self, scenes: &'a [Scene]) -> Vec<&'a str> {
-        self.visible_sources(scenes, SceneItem::video_source)
+        self.video_sources_on(scenes, CanvasId::Main)
+    }
+
+    /// Like `video_sources`, as arranged for `canvas`.
+    pub fn video_sources_on<'a>(&'a self, scenes: &'a [Scene], canvas: CanvasId) -> Vec<&'a str> {
+        self.visible_sources(scenes, canvas, SceneItem::video_source)
     }
 
     /// Visible source placements, including audio-only items. A source
     /// reached through several groups or nested scenes still appears once.
     pub fn shown_sources<'a>(&'a self, scenes: &'a [Scene]) -> Vec<&'a str> {
-        self.visible_sources(scenes, |item| item.source.as_deref())
+        self.shown_sources_on(scenes, CanvasId::Main)
+    }
+
+    /// Like `shown_sources`, selecting each nested scene's arrangement
+    /// as `Setup::for_canvas` would, without cloning a setup for a meter tick.
+    pub fn shown_sources_on<'a>(&'a self, scenes: &'a [Scene], canvas: CanvasId) -> Vec<&'a str> {
+        self.visible_sources(scenes, canvas, |item| item.source.as_deref())
+    }
+
+    fn items_on(&self, canvas: CanvasId) -> &[SceneItem] {
+        self.arrangement(canvas)
+            .map_or(&self.items, |layout| &layout.items)
     }
 
     fn visible_sources<'a>(
         &'a self,
         scenes: &'a [Scene],
+        canvas: CanvasId,
         source_of: fn(&'a SceneItem) -> Option<&'a str>,
     ) -> Vec<&'a str> {
         let mut out = Vec::new();
-        for scene in self.shown_scenes(scenes) {
-            visit(&scene.items, false, &mut |item| {
+        for scene in self.shown_scenes_on(scenes, canvas) {
+            visit(scene.items_on(canvas), false, &mut |item| {
                 if let Some(source) = source_of(item)
                     && !out.contains(&source)
                 {
@@ -1159,15 +1191,25 @@ impl Scene {
     /// This scene and the scenes its visible items show, and so on, each
     /// once, the deepest first (the order to draw them in).
     pub fn shown_scenes<'a>(&'a self, scenes: &'a [Scene]) -> Vec<&'a Scene> {
-        fn add<'a>(scene: &'a Scene, scenes: &'a [Scene], out: &mut Vec<&'a Scene>, depth: u32) {
+        self.shown_scenes_on(scenes, CanvasId::Main)
+    }
+
+    fn shown_scenes_on<'a>(&'a self, scenes: &'a [Scene], canvas: CanvasId) -> Vec<&'a Scene> {
+        fn add<'a>(
+            scene: &'a Scene,
+            scenes: &'a [Scene],
+            canvas: CanvasId,
+            out: &mut Vec<&'a Scene>,
+            depth: u32,
+        ) {
             if out.iter().any(|s| s.id == scene.id) || depth > MAX_NESTING {
                 return;
             }
-            visit(&scene.items, false, &mut |item| {
+            visit(scene.items_on(canvas), false, &mut |item| {
                 if let Some(nested) = item.scene.as_deref()
                     && let Some(nested) = scenes.iter().find(|s| s.id == nested)
                 {
-                    add(nested, scenes, out, depth + 1);
+                    add(nested, scenes, canvas, out, depth + 1);
                 }
             });
             if !out.iter().any(|s| s.id == scene.id) {
@@ -1175,7 +1217,7 @@ impl Scene {
             }
         }
         let mut out = Vec::new();
-        add(self, scenes, &mut out, 0);
+        add(self, scenes, canvas, &mut out, 0);
         out
     }
 
@@ -2602,6 +2644,7 @@ impl Setup {
             canvases: Default::default(),
             hotkeys: Default::default(),
             virtual_camera: Default::default(),
+            cover: Default::default(),
             developer: Default::default(),
             governor: Default::default(),
         })
@@ -3196,6 +3239,7 @@ impl Setup {
                  `isocast devices`",
             );
         }
+        self.audio.alerts.check("audio.alerts", &mut issues);
         self.transition
             .check_with_keyframes("transition", &keyframes, &mut issues);
         for (name, preset) in &self.transition_presets {
@@ -3210,6 +3254,9 @@ impl Setup {
         }
         if let Some(stream) = &self.stream {
             stream.check(&mut issues);
+        }
+        if let Some(message) = self.cover_problem() {
+            issues.add("cover.scene", message);
         }
         for issue in self.virtual_camera.issues(self) {
             issues.add(issue.path, issue.message);
@@ -3553,6 +3600,10 @@ impl Setup {
             .collect();
         let prev_canvas = previous.and_then(|prev| prev.for_canvas(canvas));
         for mut issue in setup.validate_with(check_text_len, prev_canvas.as_ref()) {
+            // Checked already, on every canvas's arrangement at once.
+            if issue.path == "cover.scene" {
+                continue;
+            }
             match self.vertical_path(canvas, vertical, &issue.path) {
                 VerticalPath::Own(path) => issue.path = path,
                 VerticalPath::Main => continue,

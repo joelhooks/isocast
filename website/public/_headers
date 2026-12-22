@@ -1,11 +1,11 @@
-# Response headers, applied by the isocast-site Worker's static assets
-# (website/cloudflare.config.ts; Cloudflare Pages and Netlify read the same
-# file). HTML, CSS and JS keep their names from deploy to deploy, so
-# browsers revalidate them every time; the take's media lives in a folder
-# named after its contents (media/take-<hash>/), so it is cached for a year.
+# isocast.com response headers (Cloudflare Workers Static Assets).
+# Note: script-src allows 'wasm-unsafe-eval' (for WebAssembly, never JS eval);
+# style-src allows 'unsafe-inline' because Rune injects its a11y/cursor <style>
+# nodes at runtime; worker-src/img-src/media-src allow blob: for Rune web helpers;
+# connect-src allows api.github.com solely when the user clicks Download.
 
 /*
-  Content-Security-Policy: default-src 'none'; script-src 'self' https://static.cloudflareinsights.com/beacon.min.js/; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com/beacon.min.js/; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' https://api.github.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
@@ -19,16 +19,27 @@
   Cache-Control: public, max-age=0, must-revalidate
 /404.html
   Cache-Control: public, max-age=0, must-revalidate
-/css/*
+/style.css
   Cache-Control: public, max-age=0, must-revalidate
-/js/*
+/boot.js
   Cache-Control: public, max-age=0, must-revalidate
+/loader.js
+  Cache-Control: public, max-age=0, must-revalidate
+/llms.txt
+  Cache-Control: public, max-age=0, must-revalidate
+  Content-Type: text/plain; charset=utf-8
 
+/*.wasm
+  Cache-Control: public, max-age=31536000, immutable
+/app.js
+  Cache-Control: public, max-age=31536000, immutable
+/app-webgl.js
+  Cache-Control: public, max-age=31536000, immutable
+/snippets/*
+  Cache-Control: public, max-age=31536000, immutable
 /media/*
   Cache-Control: public, max-age=31536000, immutable
-/fonts/*
-  Cache-Control: public, max-age=604800
 /img/*
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=604800
 /favicon.ico
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=604800

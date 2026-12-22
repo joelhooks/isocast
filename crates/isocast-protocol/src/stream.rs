@@ -900,7 +900,7 @@ pub struct StreamStatus {
     #[serde(default)]
     pub outage_seconds: f64,
     /// Program mix chunks lost before encoding plus encoded AAC packets
-    /// discarded during congestion/reconnects. These are stream-only losses.
+    /// discarded by congestion. Audio lost to a reconnect is part of the outage.
     #[serde(default)]
     pub audio_dropouts: u64,
     /// Sent video has exceeded 1.3 times its target for at least five seconds.

@@ -7,7 +7,7 @@ By default it offers seven tools that cover everything; see
 [Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,
 each method of the API the app and the CLI use is its own tool:
 
-111 tools. Arguments marked required must be given; ids, not names,
+119 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -17,6 +17,7 @@ Mark this moment in the recording with a label; it is written to the manifest wi
 
 | Argument | Type | Description |
 |---|---|---|
+| `back_seconds` | number (optional) | Optional seconds to shift the marker earlier (to mark what just happened); if the target take has closed, the marker goes at the current take's start. |
 | `label` (required) | string | What happens at this moment, like "intro" or "take 2". |
 
 ## add_plugin
@@ -132,6 +133,15 @@ Close a projector by `id` (from list_projectors), or every one with `all`. Where
 | `id` | string (optional) | The projector's id (`projector_list`); absent with `all`. |
 | `reason` | string (optional) | Why, for the `projectors` event (the app says "the display was disconnected"). |
 
+## cover
+
+Hide everything viewers see, at once, or put it back: call it the moment something private (a key, a message, a person) is or may be on screen, and ask questions after. on true hard-cuts every canvas, stream, recording's program file and the virtual camera to the setup's cover.scene (or black) and mutes the microphones, whatever is on air and in Studio Mode too; it returns once every running canvas shows it (shown_after_ms) and is never refused. on false puts each canvas's scene and the microphones back. The setup doesn't change. While covered, switch_scene and take_preview choose what comes back (their reply says covered). It stays on until turned off, even across an engine restart; get_status has cover {on, since, reason, scene, muted}. It can't recall what was already sent, and ISO files and the replay buffer's seconds from before still hold it.
+
+| Argument | Type | Description |
+|---|---|---|
+| `on` (required) | boolean | True hides every canvas and mutes the microphones now; false shows what each canvas has on air again and lifts the mute. |
+| `reason` | string (optional) | Why, for the people and agents who see `status.cover` (like ".env opened"). Never shown to viewers. Cut to 200 characters. Ignored with `on: false`. |
+
 ## create_collection_or_profile
 
 Make a scene collection (one empty scene on the canvas in use) or a profile (60 fps, HEVC program and ISO files to ~/Movies/Isocast), or a copy of one (copy_of: its id, OBS's Duplicate); with switch, start using it.
@@ -143,6 +153,40 @@ Make a scene collection (one empty scene on the canvas in use) or a profile (60 
 | `kind` (required) | LibraryKind |  |
 | `name` (required) | string | Its name. |
 | `switch` | boolean | Switch to it once made (refused while recording or streaming). |
+
+## cue_cancel
+
+Cancel a waiting cue by id, or every one with all: true (other people's and agents' too).
+
+| Argument | Type | Description |
+|---|---|---|
+| `all` | boolean | Or `true` to cancel every waiting cue, whoever set it. |
+| `by` | string (optional) | Who cancels, for the record (at most 80 characters). |
+| `id` | string (optional) | The waiting cue to cancel. |
+
+## cue_hold
+
+Hold every cue (on: true) or release them (on: false). Times and countdowns keep running while held: a cue whose moment comes is skipped, and releasing never fires the ones that were missed.
+
+| Argument | Type | Description |
+|---|---|---|
+| `by` | string (optional) | Who holds or releases, for the record (at most 80 characters). |
+| `on` (required) | boolean | `true`: nothing fires until released. Times and countdowns keep running, and a cue whose moment comes meanwhile is skipped, never fired late. `false`: let the cues still waiting fire again. |
+
+## cue_list
+
+The waiting cues in order and in words (text), whether they are held, and in recent what became of the last ones: fired and how late, failed, skipped or cancelled, and why.
+
+## cue_set
+
+Queue actions for the engine to run by itself, so you can plan a run of show and disconnect. Each cue has an id, when and do. when is one of {countdown_ends: SOURCE} (an on-screen countdown reaching 0:00), {after_seconds: N} or {at: TIME} (RFC 3339, or "20:00" on the engine computer's clock), at most 24 hours ahead. do is {action, args} from hotkeys_actions. To go to scene live when Starting soon's countdown ends, unless the person already did: {"cues": [{"id": "go-live", "when": {"countdown_ends": "countdown"}, "do": {"action": "scene.switch", "args": {"scene": "live"}}}]}. Call it with dry_run first and read text (the whole plan in words, cues already waiting included) and notes back to the person. A cue fires once, or is skipped if its moment passed while held or asleep. It can't start a stream. Cues never resume after a restart. After a crash, cue_list.recent reports lost cues as skipped.
+
+| Argument | Type | Description |
+|---|---|---|
+| `by` | string (optional) | Who sets them, shown beside each cue (at most 80 characters), like an agent's name. |
+| `cues` (required) | list of Cue | The cues to add to those already waiting. All of them are set, or none if one has a problem. At most 64 can wait at once. |
+| `dry_run` | boolean | Set nothing: check the cues and return the whole plan as it would be, in order and in words (`text`), to read back to the person before setting it. |
+| `replace` | boolean | Replace waiting cues that have the same ids. Without it, an id already waiting is refused, so two agents can't overwrite each other's cues by accident. |
 
 ## delete_collection_or_profile
 
@@ -739,6 +783,33 @@ Keep a stream key in the macOS Keychain for a streaming service (the live setup'
 | `key` (required) | string | The stream key from the service's dashboard. It goes into the Keychain and is never shown again; prefer `isocast stream key set` in a terminal, which keeps it out of this conversation. |
 | `server` | string (optional) | For "custom": the server it belongs to (rtmp://host/app). |
 | `service` | StreamService | The service it is for; the live setup's [stream] service if absent. |
+
+## show_chapters
+
+Generate YouTube-ready chapters from a show's scenes and markers, aligned to a stream destination clock (e.g. 'main') or recording take clock (e.g. 'take-1'). Returns chapter text (omitted when fewer than 3 chapters), structured chapters and notes.
+
+| Argument | Type | Description |
+|---|---|---|
+| `clock` | string (optional) | Output clock whose timestamps to compute: a stream destination id (such as `"main"`, `"youtube"`, or `"vertical:main"`) or a recording take (such as `"take-1"`). For a destination named like a take, use `"stream/take-1"`. Omit to pick `"main"` if present, else the first stream destination, else the first recording take. |
+| `include` | array (optional) | Which sources contribute chapters: any non-empty subset of `"markers"` and `"scenes"`. Defaults to `["markers", "scenes"]`. |
+| `min_seconds` | number (optional) | Minimum chapter length in seconds (default 10, YouTube's minimum). Shorter scenes merge into the preceding chapter. At the start, the first scene that lasts this long names the chapter at 00:00. |
+| `show` | string (optional) | Show id from `show_list`; omit for the live show or, when idle, the most recent show. |
+
+## show_get
+
+Get the post-stream (or live) summary of a show: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts. Omit show for the live or most recent show.
+
+| Argument | Type | Description |
+|---|---|---|
+| `show` | string (optional) | Show id from `show_list`; omit for the live show or, when idle, the most recent show. |
+
+## show_list
+
+List recent show logs (newest first). A show begins when the first stream or recording starts and ends when the last one stops.
+
+| Argument | Type | Description |
+|---|---|---|
+| `limit` | integer (optional) | Maximum number of shows to return, newest first (1–200; default 20). |
 
 ## shutdown_idle_daemon
 

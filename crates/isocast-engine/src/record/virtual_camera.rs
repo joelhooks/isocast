@@ -2,13 +2,14 @@
 //! compositor, recording or stream. There is no work while it is off.
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::program::{Compositor, Feed};
 use super::scenes::ProgramScenes;
+use crate::cover::{CameraCover, Cover};
 use crate::gpu::{FrameImporter, Gpu, InFlight, PendingFrame};
 use crate::pacing::Wake;
 use crate::render::{Layer, Renderer};
@@ -46,7 +47,27 @@ pub trait CameraSink<F>: Send {
 
 pub(super) enum Input<F> {
     Frame(F, Time),
+    /// Hold this cut's cover, or black, until the screen is current.
+    NoScreen,
+    /// A covered program frame, and `Cover::times` when it was taken.
+    Covered(F, Time, u64),
     Scene(Arc<ProgramScenes<F>>, String),
+}
+
+impl<F> Input<F> {
+    pub(super) fn covered(
+        gate: &Cover,
+        generation: u64,
+        covered_from: &AtomicI64,
+        frame: F,
+        time: Time,
+    ) -> Option<Self> {
+        // The slot is shared with live program. Off can let a private
+        // picture satisfy the old lower bound without changing times().
+        // Check the compositor's bound again as well as the gate.
+        (time.as_nanos() >= covered_from.load(Ordering::SeqCst) && current_cover(gate, generation))
+            .then_some(Self::Covered(frame, time, generation))
+    }
 }
 
 pub type OnCameraChange = Arc<dyn Fn(VirtualCameraStatus) + Send + Sync>;
@@ -128,10 +149,20 @@ impl Drop for VirtualCamera {
     }
 }
 
+/// Whether a camera showing `target` times its pictures by its own clock (a
+/// source's and a scene's) rather than by their canvas's, which is a moment
+/// behind. It keeps to one of them as it is covered and uncovered: a picture
+/// timed before the last is refused by applications, and ends the camera.
+pub(super) fn own_clock<P: Platform>(target: isocast_protocol::virtual_camera::Target) -> bool {
+    use isocast_protocol::virtual_camera::Target;
+    target == Target::Source || (target == Target::Scene && !P::CAMERA_IS_MONITOR)
+}
+
 pub(super) fn start<P: Platform>(
     platform: &P,
     clocks: Arc<crate::pacing::Clocks>,
     mut status: VirtualCameraStatus,
+    (cover, camera): (Arc<Cover>, Arc<CameraCover>),
     input: impl Fn(Time, u32) -> Result<Option<Input<P::Frame>>> + Send + 'static,
     on_change: OnCameraChange,
 ) -> Result<VirtualCamera> {
@@ -151,6 +182,7 @@ pub(super) fn start<P: Platform>(
                     platform.real_time_thread();
                 }
                 on_change(status.lock().clone());
+                let running = Running::new(camera.clone());
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                         let initial = status.lock().clone();
@@ -184,6 +216,8 @@ pub(super) fn start<P: Platform>(
                             completed,
                             ready,
                             size,
+                            cover,
+                            camera,
                         };
                         let result = loop {
                             let result = isocast_diagnostics::contain("camera GPU draw", || {
@@ -223,6 +257,7 @@ pub(super) fn start<P: Platform>(
                     .unwrap_or_else(|_| {
                         Err(anyhow::anyhow!("virtual_camera: output worker panicked"))
                     });
+                drop(running);
                 let final_status = {
                     let mut status = status.lock();
                     status.governor_fps = None;
@@ -247,12 +282,41 @@ pub(super) fn start<P: Platform>(
     })
 }
 
+/// The camera is taking frames, for [`Engine::wait_covered`]; not once its
+/// worker ends, however it does.
+///
+/// [`Engine::wait_covered`]: super::Engine::wait_covered
+struct Running(Arc<CameraCover>);
+
+impl Running {
+    fn new(camera: Arc<CameraCover>) -> Self {
+        camera.running.store(true, Ordering::SeqCst);
+        Self(camera)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+    }
+}
+
 struct Output<P: Platform> {
     draw: Option<Draw<P>>,
     sink: Box<dyn CameraSink<P::Frame>>,
     completed: SyncSender<Ready<P::Frame>>,
     ready: Receiver<Ready<P::Frame>>,
     size: (u32, u32),
+    cover: Arc<Cover>,
+    camera: Arc<CameraCover>,
+}
+
+impl<P: Platform> Output<P> {
+    /// The cover is on and no covered picture has been sent yet: nothing
+    /// else may be, not even the last picture again.
+    fn hiding(&self) -> bool {
+        self.cover.is_on() && self.camera.shown.load(Ordering::SeqCst) < self.cover.times()
+    }
 }
 
 struct Draw<P: Platform> {
@@ -278,7 +342,8 @@ impl<P: Platform> Draw<P> {
 
 enum Ready<F> {
     Scene(F, Time),
-    Camera(F, Time),
+    /// Whether it is a covered picture (see [`Input::Covered`]).
+    Camera(F, Time, Option<u64>),
 }
 
 fn run<P: Platform>(
@@ -295,6 +360,7 @@ fn run<P: Platform>(
     let period = Duration::from_secs(1) / fps;
     let mut clock = clocks.start("virtual_camera".into(), period);
     let mut scene: Option<(Compositor<P>, u64, (u32, u32))> = None;
+    let mut last_cover: Option<(P::Frame, u64)> = None;
     // Prepare a named scene's extra compositor before its frame clock starts.
     if !P::CAMERA_IS_MONITOR
         && initial.settings.target == isocast_protocol::virtual_camera::Target::Scene
@@ -338,7 +404,8 @@ fn run<P: Platform>(
         }
         // Skip overdue ticks, never replay a backlog into the sink.
         let now = platform.now();
-        let rate = if P::CAMERA_IS_MONITOR {
+        // A paused preview holds its last picture: not one to be hidden.
+        let rate = if P::CAMERA_IS_MONITOR && !output.hiding() {
             crate::governor::monitor_fps(fps)
         } else {
             fps
@@ -384,15 +451,31 @@ fn run<P: Platform>(
             }
             continue;
         };
-        let (frame, pts) = match input {
-            Input::Frame(frame, time) => (
-                frame,
+        let (frame, time, covered) = match input {
+            Input::NoScreen => {
+                // A complete on/off can fall between two camera ticks.
+                // Never repeat a frame from an earlier cover in its place.
+                let held = last_cover
+                    .as_ref()
+                    .filter(|(_, times)| *times == output.cover.times())
+                    .map(|(frame, _)| frame.clone());
+                draw(platform, status, output, held, tick, None)?;
+                after = tick;
+                continue;
+            }
+            Input::Covered(frame, time, times) => {
+                if !current_cover(&output.cover, times) {
+                    continue;
+                }
                 if initial.settings.target == isocast_protocol::virtual_camera::Target::Source {
-                    tick
-                } else {
-                    time
-                },
-            ),
+                    last_cover = Some((frame.clone(), times));
+                }
+                (frame, time, Some(times))
+            }
+            Input::Frame(frame, time) => {
+                last_cover = None;
+                (frame, time, None)
+            }
             Input::Scene(scenes, id) => {
                 let canvas = scenes.compiled.canvas;
                 if scene.as_ref().is_none_or(|(_, _, size)| *size != canvas) {
@@ -403,6 +486,7 @@ fn run<P: Platform>(
                     *version = scenes.version;
                     compositor.adopt(scenes, now);
                 }
+                compositor.follow_cover(&output.cover, now);
                 let selected = super::OnAir {
                     scene: id.into(),
                     from: None,
@@ -424,16 +508,22 @@ fn run<P: Platform>(
                 continue;
             }
         };
-        after = pts;
+        after = time;
+        let pts = if own_clock::<P>(initial.settings.target) {
+            tick
+        } else {
+            time
+        };
         if P::CAMERA_IS_MONITOR
             && (platform.frame_size(&frame) == output.size || output.sink.fits_canvas())
             && initial.settings.target != isocast_protocol::virtual_camera::Target::Source
         {
             // Already the right size, or fitted by the native sink.
-            send(platform, status, output, frame, pts, &mut latencies, fps)?;
+            let ready = (frame, pts, covered);
+            send(platform, status, output, ready, &mut latencies, fps)?;
             continue;
         }
-        draw(platform, status, output, frame, pts)?;
+        draw(platform, status, output, Some(frame), pts, covered)?;
     }
 }
 
@@ -458,6 +548,9 @@ fn overdue(start: u64, end: u64, fps: u32, live_fps: u32) -> u64 {
 }
 
 fn repeat<P: Platform>(status: &Mutex<VirtualCameraStatus>, output: &mut Output<P>) -> Result<()> {
+    if output.hiding() {
+        return Ok(());
+    }
     let sent = output.sink.repeat_last()?;
     let mut status = status.lock();
     if sent {
@@ -473,17 +566,24 @@ fn draw<P: Platform>(
     platform: &P,
     status: &Arc<Mutex<VirtualCameraStatus>>,
     output: &mut Output<P>,
-    frame: P::Frame,
+    frame: Option<P::Frame>,
     pts: Time,
+    covered: Option<u64>,
 ) -> Result<()> {
     let size = output.size;
     let draw = match &mut output.draw {
         Some(draw) => draw,
         slot @ None => slot.insert(Draw::new(platform, size)?),
     };
-    let Some(frame) = P::retain_frame(&frame, crate::FrameUse::Auxiliary) else {
-        status.lock().frames_dropped += 1;
-        return Ok(());
+    let frame = match frame {
+        Some(frame) => {
+            let Some(kept) = P::retain_frame(&frame, crate::FrameUse::Auxiliary) else {
+                status.lock().frames_dropped += 1;
+                return Ok(());
+            };
+            Some(kept)
+        }
+        None => None,
     };
     if !draw.in_flight.available()? {
         status.lock().frames_dropped += 1;
@@ -493,17 +593,23 @@ fn draw<P: Platform>(
         status.lock().frames_dropped += 1;
         return Ok(());
     };
-    let picture = draw.importer.import(&frame)?;
+    let picture = frame
+        .as_ref()
+        .map(|frame| draw.importer.import(frame))
+        .transpose()?;
     let target = draw.importer.target(&buffer)?;
-    let mut layer = Layer::full(&picture, size.0, size.1);
-    layer.fit = isocast_protocol::Fit::Contain;
-    layer.background = Some([0.0, 0.0, 0.0, 1.0]);
+    let layer = picture.as_ref().map(|picture| {
+        let mut layer = Layer::full(picture, size.0, size.1);
+        layer.fit = isocast_protocol::Fit::Contain;
+        layer.background = Some([0.0, 0.0, 0.0, 1.0]);
+        layer
+    });
     let mut encoder = draw.gpu.device.create_command_encoder(&Default::default());
     draw.renderer.encode(
         &draw.gpu,
         &mut encoder,
         &target,
-        &[layer],
+        layer.as_slice(),
         size,
         wgpu::Color::BLACK,
     );
@@ -512,7 +618,10 @@ fn draw<P: Platform>(
     let status = status.clone();
     PendingFrame::new(buffer, done.clone()).then(move |buffer, _| {
         let _held = (frame, picture);
-        if completed.try_send(Ready::Camera(buffer, pts)).is_err() {
+        if completed
+            .try_send(Ready::Camera(buffer, pts, covered))
+            .is_err()
+        {
             status.lock().frames_dropped += 1;
         }
     });
@@ -528,12 +637,26 @@ fn receive<P: Platform>(
     fps: u32,
 ) -> Result<()> {
     // A draw queued before the pause must not trigger a new draw or readback.
-    if P::CAMERA_IS_MONITOR && crate::governor::monitor_fps(fps) == 0 {
+    if P::CAMERA_IS_MONITOR && crate::governor::monitor_fps(fps) == 0 && !output.hiding() {
         return Ok(());
     }
     match ready {
-        Ready::Scene(frame, pts) => draw(platform, status, output, frame, pts),
-        Ready::Camera(frame, pts) => send(platform, status, output, frame, pts, latencies, fps),
+        Ready::Scene(frame, pts) => draw(platform, status, output, Some(frame), pts, None),
+        Ready::Camera(frame, pts, covered) => {
+            let ready = (frame, pts, covered);
+            send(platform, status, output, ready, latencies, fps)
+        }
+    }
+}
+
+fn current_cover(cover: &Cover, generation: u64) -> bool {
+    cover.is_on() && cover.times() == generation
+}
+
+fn can_send(cover: &Cover, pts: Time, covered: Option<u64>) -> bool {
+    match covered {
+        Some(generation) => current_cover(cover, generation),
+        None => !cover.covers(pts),
     }
 }
 
@@ -541,12 +664,19 @@ fn send<P: Platform>(
     platform: &P,
     status: &Mutex<VirtualCameraStatus>,
     output: &mut Output<P>,
-    buffer: P::Frame,
-    pts: Time,
+    (buffer, pts, covered): (P::Frame, Time, Option<u64>),
     latencies: &mut Vec<f64>,
     fps: u32,
 ) -> Result<()> {
+    // Includes a GPU completion that missed both edges of the cover.
+    if !can_send(&output.cover, pts, covered) {
+        status.lock().frames_dropped += 1;
+        return Ok(());
+    }
     let sent = output.sink.send(&buffer, pts)?;
+    if sent && let Some(times) = covered {
+        output.camera.shown.fetch_max(times, Ordering::SeqCst);
+    }
     let mut status = status.lock();
     if sent {
         status.frames_sent += 1;
@@ -570,6 +700,58 @@ fn send<P: Platform>(
 mod cadence_tests {
     use super::{due, overdue};
 
+    #[test]
+    fn a_source_camera_waiting_for_cover_cannot_take_live_program_after_off() {
+        use super::*;
+        use crate::source::{FrameSlot, Timeline};
+
+        let cover = Arc::new(Cover::default());
+        let slot = FrameSlot::program(Arc::new(Timeline::default()), &cover);
+        let start = Time::from_nanos(10);
+        cover.on(start, true);
+        let generation = cover.times();
+        let covered_from = AtomicI64::new(start.as_nanos());
+        slot.push_program("card", start, generation);
+        let pick = |from| {
+            let (frame, time) = slot.wait_from(from, Duration::ZERO)?;
+            Input::covered(&cover, generation, &covered_from, frame, time)
+        };
+        assert!(matches!(pick(start), Some(Input::Covered("card", _, _))));
+
+        // A's worker has read the lower bound; main switches back to B
+        // before wait_from returns. Off does not bump the generation.
+        let from = Time::from_nanos(covered_from.load(Ordering::SeqCst));
+        let live = Time::from_nanos(20);
+        cover.off(live);
+        covered_from.store(i64::MAX, Ordering::SeqCst);
+        slot.push_program("private B", live, generation);
+        assert_eq!(
+            slot.wait_from(from, Duration::ZERO),
+            Some(("private B", live))
+        );
+        assert!(pick(from).is_none(), "sent B to A's recipients");
+
+        cover.on(Time::from_nanos(30), true);
+        covered_from.store(30, Ordering::SeqCst);
+        slot.push_program("new card", Time::from_nanos(30), cover.times());
+        assert!(pick(from).is_none(), "tagged a later cut as the old one");
+    }
+
+    #[test]
+    fn camera_cover_completions_must_still_belong_to_this_cut() {
+        use super::*;
+        let gate = Cover::default();
+        let pts = Time::from_nanos(10);
+        gate.on(pts, true);
+        let old = Some(gate.times());
+        assert!(can_send(&gate, pts, old));
+        gate.off(Time::from_nanos(20));
+        assert!(!can_send(&gate, pts, old));
+        assert!(can_send(&gate, Time::from_nanos(21), None));
+        gate.on(Time::from_nanos(30), true);
+        assert!(!can_send(&gate, pts, old));
+        assert!(can_send(&gate, Time::from_nanos(30), Some(gate.times())));
+    }
     #[test]
     fn overdue_counts_only_sends_due_before_the_wake_tick() {
         for (rate, missed) in [(30, 30), (15, 15), (5, 5), (0, 2)] {

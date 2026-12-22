@@ -7,6 +7,10 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 
 ## Commands
 
+- [`isocast show`](#isocast-show)
+  - [`isocast show list`](#isocast-show-list)
+  - [`isocast show get`](#isocast-show-get)
+  - [`isocast show chapters`](#isocast-show-chapters)
 - [`isocast history`](#isocast-history)
   - [`isocast history show`](#isocast-history-show)
   - [`isocast history diff`](#isocast-history-diff)
@@ -32,6 +36,12 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast hotkeys actions`](#isocast-hotkeys-actions)
   - [`isocast hotkeys defaults`](#isocast-hotkeys-defaults)
   - [`isocast hotkeys input`](#isocast-hotkeys-input)
+- [`isocast cue`](#isocast-cue)
+  - [`isocast cue set`](#isocast-cue-set)
+  - [`isocast cue list`](#isocast-cue-list)
+  - [`isocast cue cancel`](#isocast-cue-cancel)
+  - [`isocast cue hold`](#isocast-cue-hold)
+  - [`isocast cue release`](#isocast-cue-release)
 - [`isocast encoders`](#isocast-encoders)
 - [`isocast gpu-adapter`](#isocast-gpu-adapter)
 - [`isocast setup`](#isocast-setup)
@@ -125,6 +135,10 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast canvas remove`](#isocast-canvas-remove)
 - [`isocast screen`](#isocast-screen)
   - [`isocast screen pick`](#isocast-screen-pick)
+- [`isocast cover`](#isocast-cover)
+  - [`isocast cover on`](#isocast-cover-on)
+  - [`isocast cover off`](#isocast-cover-off)
+  - [`isocast cover status`](#isocast-cover-status)
 - [`isocast replay`](#isocast-replay)
   - [`isocast replay start`](#isocast-replay-start)
   - [`isocast replay stop`](#isocast-replay-stop)
@@ -176,6 +190,7 @@ Isocast: scene-based recording with per-source ISO files, controlled from the co
 Usage: isocast [OPTIONS] <COMMAND>
 
 Commands:
+  show         List shows, inspect a post-stream summary, or print YouTube chapters
   history      List setup versions, compare them, save a checkpoint or restore one
   undo         Undo the last change in this collection, or N changes
   remote       Remote-control settings, pairing and client identities
@@ -183,6 +198,7 @@ Commands:
   report       Create a private, redacted bug-report zip. Nothing is uploaded unless you pass --submit
   logs         Read structured logs (also works when the daemon is stopped)
   hotkeys      Customize profile hotkeys, including global keys and push-to-talk
+  cue          Cues: the engine runs a queued action by itself when an on-screen countdown ends, after a while or at a time, so a run of show needs nobody connected
   encoders     List recording codecs and the containers each supports
   gpu-adapter  Show the daemon's graphics adapter identity (Windows DX12 LUID)
   setup        Work with setup files
@@ -202,7 +218,7 @@ Commands:
   overview     Show one compact summary of the live setup, scenes, sources, audio levels, connected devices, permissions, outputs and problems
   hello        Show what the engine is: its machine's operating system and name, its identity, build, protocol version and how many methods it offers (all of them with --json)
   split        Split the background recording into a new take at the next whole second, without stopping any device
-  marker       Mark this moment in the background recording, with a label
+  marker       Mark this moment (or --back seconds earlier) in the running recording or stream
   refresh      Reload a browser source's page in the background recording, bypassing the cache
   scene        Put a scene on air, by id, with its transition (the scene's, else the setup's) unless --cut, --fade MS or --transition is given. While recording, the switch goes into the manifest's scene timeline
   preview      Stage a scene in preview, by id, to put on air with `take`
@@ -223,6 +239,7 @@ Commands:
   stream       Stream the program live over RTMP or RTMPS to the live setup's [stream] service, and keep its stream key in the Keychain
   canvas       Canvases besides the main one (#84): the vertical canvas and `[[canvases]]`, each with its own size, frame rate, scene (or the main one's), recording and stream destinations
   screen       Choose screens and windows in the desktop's sharing dialog, where they can't be listed (Linux)
+  cover        Hide everything viewers see at once and mute the microphones, and put it all back: a panic button for every stream, recording and canvas
   replay       The replay buffer: keep the last seconds of the program in memory, and save them to a file on demand
   websocket    The obs-websocket v5 server, so OBS tools (Stream Deck, Touch Portal, Streamer.bot, scripts) drive Isocast. Off until enabled
   roots        The folders other computers can use (remote control and obs-websocket clients): see and, on this machine, choose them
@@ -245,6 +262,74 @@ Options:
   -V, --version          Print version
 
 Getting started: `isocast permissions` shows what macOS allows, `isocast setup init --apply` makes a setup from this Mac's devices, `isocast frame` saves a picture of the program, `isocast start --seconds 10` records a test, and `isocast status` shows how it went. Agents: `isocast mcp`.
+```
+
+## isocast show
+
+```text
+List shows, inspect a post-stream summary, or print YouTube chapters
+
+Usage: isocast show [OPTIONS] <COMMAND>
+
+Commands:
+  list      List recent shows, newest first
+  get       Print a post-stream (or live) summary: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts
+  chapters  Print YouTube-ready chapters generated from scenes and markers
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast show list
+
+```text
+List recent shows, newest first
+
+Usage: isocast show list [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --limit <LIMIT>    Maximum number of shows to return (1–200; default 20)
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast show get
+
+```text
+Print a post-stream (or live) summary: length, time per scene, markers, saved replays, dropped frames, outages, warnings and alerts
+
+Usage: isocast show get [OPTIONS] [SHOW]
+
+Arguments:
+  [SHOW]  Show id from `isocast show list`; defaults to the live or most recent show
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast show chapters
+
+```text
+Print YouTube-ready chapters generated from scenes and markers
+
+Usage: isocast show chapters [OPTIONS] [SHOW]
+
+Arguments:
+  [SHOW]  Show id from `isocast show list`; defaults to the live or most recent show
+
+Options:
+      --clock <CLOCK>              Output clock to align timestamps to: a stream destination id (such as "main" or "youtube") or a recording take (such as "take-1")
+      --engine <ENGINE>            Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --include <INCLUDE>          Which events to include: comma-separated combination of "markers" and "scenes" (default: markers,scenes)
+      --min-seconds <MIN_SECONDS>  Minimum length of each chapter in seconds (default: 10)
+      --json                       Print the engine's JSON result
+  -h, --help                       Print help
 ```
 
 ## isocast history
@@ -653,6 +738,158 @@ Options:
       --hold-ms <HOLD_MS>  
       --json               
   -h, --help               Print help
+```
+
+## isocast cue
+
+```text
+Cues: the engine runs a queued action by itself when an on-screen countdown ends, after a while or at a time, so a run of show needs nobody connected
+
+Usage: isocast cue [OPTIONS] <COMMAND>
+
+Commands:
+  set      Queue an action for the engine to run by itself, once: when an
+           on-screen countdown ends, after a while, or at a time. You can close
+           everything but the engine. Take the show live when Starting soon's
+           countdown hits 0:00, unless you already did:
+  list     The waiting cues in order, and what became of the latest ones
+  cancel   Cancel a waiting cue, or all of them
+  hold     Hold every cue: nothing fires until `cue release`. Times and countdowns keep running, and a cue whose moment comes meanwhile is skipped, never fired late
+  release  Let the cues still waiting fire again
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -h, --help             Print help
+```
+
+## isocast cue set
+
+```text
+Queue an action for the engine to run by itself, once: when an
+on-screen countdown ends, after a while, or at a time. You can close
+everything but the engine. Take the show live when Starting soon's
+countdown hits 0:00, unless you already did:
+
+  isocast cue set --when-countdown-ends countdown --switch live
+
+With --dry-run, nothing is set and the whole plan is printed in
+order. Several at once: --file plan.json.
+
+Usage: isocast cue set [OPTIONS] <--when-countdown-ends <SOURCE>|--after <TIME>|--at <TIME>|--file <FILE>> <--switch <SCENE>|--do <ACTION>|--file <FILE>> [ID]
+
+Arguments:
+  [ID]
+          A name to cancel or replace it by (lowercase letters, digits and dashes). Made from the action if absent, like switch-live
+
+Options:
+      --engine <ENGINE>
+          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+
+      --when-countdown-ends <SOURCE>
+          When this countdown reaches 0:00 on air: the id of a text source with countdown_seconds. Skipped if the show has moved on by then
+
+      --after <TIME>
+          After this long: 90, 90s, 5m, 1h30m or 5:00
+
+      --at <TIME>
+          At this time in the next 24 hours: 20:00 or 20:00:30 on the engine computer's clock, or RFC 3339 (2026-12-21T20:00:00+01:00)
+
+      --switch <SCENE>
+          Put this scene (its id) on air, with its usual transition
+
+      --canvas <CANVAS>
+          Which canvas --switch switches: main, or one that doesn't follow it
+          
+          [default: main]
+
+      --do <ACTION>
+          Or another action, like audio.unmute or recording.stop (`isocast hotkeys actions` lists them; a cue can't start a stream or toggle)
+
+      --args <JSON>
+          The --do action's arguments as JSON, like '{"source":"mic"}'
+
+      --only-if-scene <SCENE>
+          Only if this scene is on air at that moment
+
+      --label <LABEL>
+          What people see it called
+
+      --file <FILE>
+          Several cues from a JSON file ("-" for stdin): a list of {"id", "when", "do"}, as cue_set takes them
+
+      --replace
+          Replace waiting cues with the same ids, which is refused otherwise
+
+      --dry-run
+          Set nothing: check it and print the whole plan as it would be
+
+      --by <NAME>
+          Who sets it, shown beside the cue
+          
+          [default: cli]
+
+      --json
+          
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## isocast cue list
+
+```text
+The waiting cues in order, and what became of the latest ones
+
+Usage: isocast cue list [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast cue cancel
+
+```text
+Cancel a waiting cue, or all of them
+
+Usage: isocast cue cancel [OPTIONS] [ID]
+
+Arguments:
+  [ID]  The cue's id
+
+Options:
+      --all              Cancel every waiting cue, whoever set it
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast cue hold
+
+```text
+Hold every cue: nothing fires until `cue release`. Times and countdowns keep running, and a cue whose moment comes meanwhile is skipped, never fired late
+
+Usage: isocast cue hold [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast cue release
+
+```text
+Let the cues still waiting fire again
+
+Usage: isocast cue release [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
 ```
 
 ## isocast encoders
@@ -1557,14 +1794,15 @@ Options:
 ## isocast marker
 
 ```text
-Mark this moment in the background recording, with a label
+Mark this moment (or --back seconds earlier) in the running recording or stream
 
-Usage: isocast marker [OPTIONS] <LABEL>
+Usage: isocast marker [OPTIONS] [LABEL]
 
 Arguments:
-  <LABEL>  
+  [LABEL]  [default: ""]
 
 Options:
+      --back <SECONDS>   Shift the marker this many seconds earlier. If the take has closed, mark the start of the current one
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --json             
   -h, --help             Print help
@@ -2291,6 +2529,64 @@ Arguments:
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --json             Print the result as JSON
+  -h, --help             Print help
+```
+
+## isocast cover
+
+```text
+Hide everything viewers see at once and mute the microphones, and put it all back: a panic button for every stream, recording and canvas
+
+Usage: isocast cover [OPTIONS] <COMMAND>
+
+Commands:
+  on      Hide everything viewers see, now: every canvas cuts to the setup's [cover] scene (or black) and the microphones are muted, whatever is on air and in Studio Mode too. Returns once every running canvas shows it
+  off     Show what each canvas has on air again, and lift the mute
+  status  Whether it is covered, since when and why, and what viewers see
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -h, --help             Print help
+```
+
+## isocast cover on
+
+```text
+Hide everything viewers see, now: every canvas cuts to the setup's [cover] scene (or black) and the microphones are muted, whatever is on air and in Studio Mode too. Returns once every running canvas shows it
+
+Usage: isocast cover on [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --reason <REASON>  Why, for whoever looks at `isocast status` (never shown to viewers)
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast cover off
+
+```text
+Show what each canvas has on air again, and lift the mute
+
+Usage: isocast cover off [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast cover status
+
+```text
+Whether it is covered, since when and why, and what viewers see
+
+Usage: isocast cover status [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
   -h, --help             Print help
 ```
 

@@ -55,10 +55,17 @@ pub(super) struct ProgramScenes<F> {
     /// item is where it was.
     pub generation: u64,
     pub compiled: Arc<CompiledScenes>,
+    /// The scene this setup shows while covered; empty (which no scene is
+    /// called) for black. Comes with the scenes it is one of, so a new
+    /// setup never shows its own scene of the old cover's name.
+    pub cover: Arc<str>,
     pub scene_assets: Arc<SceneAssets>,
     /// Each compiled source's frames, by source index (`None` while it
     /// isn't running).
     pub slots: Vec<Option<Arc<FrameSlot<F>>>>,
+    /// Identify a screen even while reopening leaves its slot empty.
+    /// When a slot exists it takes precedence (an ISO can pin it).
+    pub configured_screens: Vec<bool>,
     /// Each compiled source's filters, by source index.
     pub filters: Vec<Arc<[Filter]>>,
     /// Each compiled source's opt-in temporal ring buffer depth (0 = off).
@@ -95,6 +102,10 @@ pub(super) struct SceneInput<F> {
     pub revision: u64,
     /// The sources running, and stinger videos.
     pub slots: Slots<F>,
+    /// Those of them capturing a screen now, whatever `setup` says they
+    /// are: a source whose kind changed runs as it was until it reopens (a
+    /// recording keeps it to its end), and a cover must not show it.
+    pub screens: Arc<[String]>,
 }
 
 impl<F> Clone for SceneInput<F> {
@@ -103,6 +114,7 @@ impl<F> Clone for SceneInput<F> {
             setup: self.setup.clone(),
             revision: self.revision,
             slots: self.slots.clone(),
+            screens: self.screens.clone(),
         }
     }
 }
@@ -561,6 +573,11 @@ fn resolve<F: Clone>(
         revision: input.revision,
         generation: resolver.generation,
         slots: compiled.sources.iter().map(|id| slot(id)).collect(),
+        configured_screens: compiled
+            .sources
+            .iter()
+            .map(|id| setup.source(id).is_some_and(|s| s.kind.is_screen()))
+            .collect(),
         scene_assets: resolver.scene_assets.clone(),
         filters,
         history_frames,
@@ -589,6 +606,61 @@ fn resolve<F: Clone>(
                 _ => None,
             })
             .collect(),
+        cover: setup
+            .cover_scene()
+            .filter(|scene| {
+                let shown = setup.cover_sources(scene);
+                !input.screens.iter().any(|id| shown.contains(&id.as_str()))
+            })
+            .map_or("", |scene| scene.id.as_str())
+            .into(),
         compiled: Arc::new(compiled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source keeps capturing what it did until it reopens under its new
+    /// kind (to the take's end, while one records it), so the setup alone
+    /// can't say what a cover scene shows.
+    #[test]
+    fn a_cover_scene_showing_a_source_that_still_captures_the_screen_is_black() {
+        let setup: Arc<Setup> = Arc::new(
+            Setup::from_json(
+                r##"{"version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+                "sources": [{"id": "card", "kind": "color", "color": "#204060"},
+                            {"id": "other", "kind": "color", "color": "#000000"}],
+                "scenes": [{"id": "live"}, {"id": "brb", "items": [{"source": "card",
+                            "rect": {"x": 0, "y": 0, "width": 64, "height": 64}}]}],
+                "cover": {"scene": "brb"},
+                "recording": {"folder": ".", "program": {"encoder": {"codec": "hevc"}}}}"##,
+            )
+            .unwrap(),
+        );
+        let cover = |screens: &[&str]| {
+            let mut resolver = Resolver {
+                ids: NodeIds::default(),
+                layouter: Layouter::default(),
+                contents: Contents::default(),
+                scene_assets: Arc::default(),
+                reported: HashMap::new(),
+                current: None,
+                geometry: Vec::new(),
+                generation: 0,
+            };
+            let input = SceneInput::<()> {
+                setup: setup.clone(),
+                revision: 1,
+                slots: Vec::new(),
+                screens: screens.iter().map(|id| id.to_string()).collect(),
+            };
+            let size: FrameSize<()> = Arc::new(|()| (64, 64));
+            resolve(input, &mut resolver, &size, &DataStore::default(), 1).cover
+        };
+        assert_eq!(&*cover(&[]), "brb");
+        assert_eq!(&*cover(&["other"]), "brb");
+        assert_eq!(&*cover(&["card"]), "");
     }
 }

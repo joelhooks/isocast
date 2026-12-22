@@ -1,0 +1,14 @@
+# Isocast
+
+> Free, open-source recorder and streaming studio written in Rust. Records the program plus every screen, window, and camera as separate synced ISO files on one clock. The app, CLI, and AI agents (`isocast mcp`, 106 tools) share one engine.
+
+Available for Mac (Apple silicon, macOS 14+), Linux (Ubuntu 24.04, Debian 12, tarball), and Windows (x64). Dual-licensed MIT or Apache 2.0.
+
+## Links
+
+- [Home](https://isocast.com/): Interactive embedded Rune build of Isocast and download selector.
+- [GitHub repository](https://github.com/anomalyco/isocast): Source code, issues, and documentation.
+- [Releases](https://github.com/anomalyco/isocast/releases/latest): Latest installers and SHA-256 checksums.
+- [MCP setup](https://github.com/anomalyco/isocast/blob/main/docs/mcp-tools.md): Connect an agent with `claude mcp add isocast -- isocast mcp`.
+- [Setup reference](https://github.com/anomalyco/isocast/blob/main/docs/setup-reference.md): Plain-text TOML/JSON schema and WGSL Shader ABI 1.
+- [Benchmarks](https://github.com/anomalyco/isocast/blob/main/docs/benchmarks.md): CPU, memory, and frame-drop numbers against OBS Studio 32.2.2 (OpenGL).

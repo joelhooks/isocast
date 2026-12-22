@@ -118,6 +118,12 @@ pub struct Collection {
         skip_serializing_if = "crate::virtual_camera::VirtualCameraSettings::is_default"
     )]
     pub virtual_camera: crate::virtual_camera::VirtualCameraSettings,
+    /// What viewers see and hear while the program is covered.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::cover::CoverSettings::is_default"
+    )]
+    pub cover: crate::cover::CoverSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -358,6 +364,7 @@ impl Setup {
     pub fn from_parts(collection: Collection, profile: Profile) -> Setup {
         let Collection {
             virtual_camera,
+            cover,
             version,
             name,
             canvas: CollectionCanvas { width, height },
@@ -456,6 +463,7 @@ impl Setup {
             .collect();
         Setup {
             virtual_camera,
+            cover,
             version,
             name,
             canvas: Canvas { width, height, fps },
@@ -503,6 +511,7 @@ impl Setup {
     pub fn into_parts(self, profile_name: &str) -> (Collection, Profile) {
         let Setup {
             virtual_camera,
+            cover,
             version,
             name,
             canvas: Canvas { width, height, fps },
@@ -585,6 +594,7 @@ impl Setup {
             .collect();
         let collection = Collection {
             virtual_camera,
+            cover,
             version,
             name,
             canvas: CollectionCanvas { width, height },
@@ -727,6 +737,7 @@ impl Collection {
             vertical: None,
             canvases: Default::default(),
             virtual_camera: Default::default(),
+            cover: Default::default(),
         }
     }
 }

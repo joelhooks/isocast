@@ -26,6 +26,7 @@ fn fields(setup: &Setup) -> Value {
         "audio": setup.audio,
         "sources": mics,
         "stream": setup.stream,
+        "cover": setup.cover,
         "governor": setup.governor,
         "developer": setup.developer,
     });
@@ -34,6 +35,7 @@ fn fields(setup: &Setup) -> Value {
     // and resetting one field doesn't reset a sibling changed elsewhere.
     fields["recording"]["replay"] = json!(setup.recording.replay);
     fields["recording"]["iso"]["source_audio"] = json!(setup.recording.iso.source_audio);
+    fields["audio"]["alerts"] = json!(setup.audio.alerts);
     stream_defaults(&mut fields);
     stream_defaults(&mut fields["vertical"]);
     if let Some(canvases) = fields["canvases"].as_array_mut() {

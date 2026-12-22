@@ -228,6 +228,22 @@ fn divider(a: usize, b: usize, x: f32, widths: [f32; 5]) -> El {
         })
 }
 
+/// Everything under the stage: a toast stays above it, clear of every
+/// control (and of Uncover above all).
+pub fn below_stage(s: &App) -> f32 {
+    let docks = if s.layout.visible.contains(&true) {
+        s.layout.rows(s.height)
+    } else {
+        0.
+    };
+    let bar = |on: bool, height: f32| if on { height } else { 0. };
+    docks
+        + bar(s.layout.status, 24.)
+        + bar(s.layout.transport, 52.)
+        + crate::alerts::height(s)
+        + crate::cues::height(s)
+}
+
 pub fn docks(s: &App, width: f32, height: f32) -> Option<El> {
     let shown: Vec<_> = (0..5).filter(|&i| s.layout.visible[i]).collect();
     if shown.is_empty() {

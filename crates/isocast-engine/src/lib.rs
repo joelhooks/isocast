@@ -11,6 +11,7 @@ pub mod capacity;
 mod chat;
 pub(crate) mod compiled;
 mod content;
+pub mod cover;
 pub mod critical;
 pub mod data;
 pub mod device_match;
@@ -673,6 +674,17 @@ pub trait Platform: Clone + Send + Sync + 'static {
         sink: ScreenSink<Self::Frame>,
     ) -> anyhow::Result<(Self::Capture, CaptureFormat)> {
         self.capture_screen(target, fps, ten_bit, cursor, sink.video)
+    }
+
+    /// Ask an existing screen capture for a fresh sample after uncover.
+    /// Return immediately; deliver through the original sink, with the
+    /// capture time. Platforms without a pull API wait for the next frame.
+    fn request_screen_frame(&self, _capture: &Self::Capture) {}
+
+    /// A backend may need an estimated timestamp for ISO timing when a
+    /// producer omits its own. That estimate cannot establish freshness.
+    fn screen_time_confirmed(_frame: &Self::Frame) -> bool {
+        true
     }
 
     /// The capture is still open but intentionally holding its last frame

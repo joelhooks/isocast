@@ -140,7 +140,7 @@ impl Daemon {
             if state.streaming_on(canvas) {
                 return Err(wrong(format!(
                     "canvas {canvas:?} is streaming; stop it first (`isocast stream stop \
-                     --canvas {canvas}`, or MCP's stop_stream with canvas \"{canvas}\")"
+                     --canvas {canvas}`, or call `stream_stop` with canvas \"{canvas}\")"
                 )));
             }
         }

@@ -12,6 +12,8 @@ use crate::App;
 pub(super) struct Keyboard {
     config: Config,
     chords: Vec<Chord>,
+    /// The cover's, which go ahead of everything else.
+    covers: Vec<Chord>,
     // Key -> original modifiers, or None for a press taken by the recorder.
     held: HashMap<String, Option<u32>>,
 }
@@ -20,12 +22,16 @@ impl Keyboard {
     fn matches(&mut self, config: &Config, chord: &Chord) -> bool {
         if &self.config != config {
             self.config = config.clone();
-            self.chords = config
-                .usable()
-                .0
-                .values()
-                .filter_map(|b| Chord::parse(&b.keys).ok())
-                .collect();
+            self.chords.clear();
+            self.covers.clear();
+            for binding in config.usable().0.values() {
+                if let Ok(chord) = Chord::parse(&binding.keys) {
+                    if binding.action.starts_with("cover.") {
+                        self.covers.push(chord.clone());
+                    }
+                    self.chords.push(chord);
+                }
+            }
         }
         self.chords.contains(chord)
     }
@@ -41,15 +47,20 @@ fn bits(mods: Mods) -> u32 {
 }
 
 fn input(s: &mut App, chord: Chord, phase: Phase) {
-    let params = InputParams {
+    let method = Method::HotkeysInput(InputParams {
         keys: chord.canonical(),
         phase,
-    };
-    s.call(Method::HotkeysInput(params), |s, result| {
+    });
+    let reply = |s: &mut App, result: Result<serde_json::Value, crate::daemon::CallError>| {
         if let Err(error) = result {
             s.error(error.message);
         }
-    });
+    };
+    if s.hotkeys.keyboard.covers.contains(&chord) {
+        s.call_now(method, reply);
+    } else {
+        s.call(method, reply);
+    }
 }
 
 fn release(s: &mut App, name: &str) -> bool {

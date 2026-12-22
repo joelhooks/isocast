@@ -98,6 +98,7 @@ rejected, including typos inside a transition.
 | `recording.marker` | `{"label":"Intro"}` |
 | `streaming.start`, `.stop`, `.toggle` | `{}`; use the profile's configured service |
 | `studio.toggle`, `transition.take` | `{}` |
+| `cover.on`, `cover.off`, `cover.toggle` | `{}` |
 | `scene.switch`, `scene.preview` | `{"scene":"scene-id"}` |
 | `scene.switch_index`, `scene.preview_index` | `{"index":1}` (one-based current scene order) |
 | `item.show`, `.hide`, `.toggle` | `{"scene":"scene-id","item":"item-id"}` |
@@ -165,6 +166,10 @@ while a cut is pending. Cut steps are 50 ms when every file is 60 fps,
 100 ms with a 30 fps file, and up to 1 s with odd rates. The streaming output
 is never paused. See [getting-started.md](getting-started.md) for what a
 pause does to the files.
+
+The cover's keys have a worker of their own, so hiding everything never waits
+for another action (a stream starting, a library switching). See
+[streaming.md](streaming.md#cover-hide-everything-at-once).
 
 ## API and client integration
 

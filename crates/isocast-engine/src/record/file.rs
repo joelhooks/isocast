@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, SendError, Sender};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
+use isocast_protocol::manifest::VideoFaultKind;
 use isocast_protocol::{Source, SourceKind};
 use parking_lot::Mutex;
 
@@ -124,6 +125,9 @@ pub(super) struct IsoDemand {
     /// backlogged thread can't leave the split's ticks to admission (#29).
     /// `MAX` if none.
     split: AtomicI64,
+    /// Keep the cut visible to a failed clock even after the writer
+    /// settled the handoff without a picture.
+    last_split: AtomicI64,
 }
 
 impl Default for IsoDemand {
@@ -131,6 +135,7 @@ impl Default for IsoDemand {
         Self {
             writer: AtomicI64::new(i64::MIN),
             split: AtomicI64::new(i64::MAX),
+            last_split: AtomicI64::new(i64::MIN),
         }
     }
 }
@@ -147,6 +152,12 @@ impl IsoDemand {
     /// be sent once that one's time is a take's length past.
     pub(super) fn split_sent(&self, at: Time) {
         self.split.store(at.as_nanos(), Ordering::Release);
+        self.last_split.store(at.as_nanos(), Ordering::Release);
+    }
+
+    pub(super) fn restart_due(&self, failed: Time, tick: Time) -> bool {
+        let at = Time::from_nanos(self.last_split.load(Ordering::Acquire));
+        failed < at && at <= tick
     }
 
     /// The split at `at` started its take, or never will: stop asking for
@@ -179,6 +190,9 @@ pub(super) fn write_files<W: FileWriter>(
     missed_audio: Arc<AtomicU64>,
     source: Option<Arc<FrameSlot<W::Frame>>>,
     wanted: Arc<IsoDemand>,
+    now: impl Fn() -> Time,
+    faults: Receiver<(Time, String)>,
+    warn: impl Fn(String),
 ) where
     W::Frame: Clone,
 {
@@ -213,6 +227,30 @@ pub(super) fn write_files<W: FileWriter>(
                 });
             });
         };
+        // Both a picture and a failure can cross the cut. In either case
+        // commit the old file before its last audio arrives, and bound its
+        // recovery incident before the next file can fail.
+        let close_at_split = |mut old: OpenFile<W>, at, take, mut failure: Result<()>| {
+            if failure.is_ok() && old.crash_safe {
+                let committed = old.writer.commit().map(|_| ());
+                old.publish_committed();
+                failure = committed
+                    .with_context(|| {
+                        format!(
+                            "{}: could not commit the take's files at the split",
+                            old.plan.spec.path.display()
+                        )
+                    })
+                    .map_err(|e| old.stopped(&warn, VideoFaultKind::WriterFailed, e));
+            }
+            clock.recovery.output_split(&old.plan.source, at);
+            Closing {
+                at,
+                take,
+                file: old,
+                failure,
+            }
+        };
         let mut take = 0;
         let mut file = OpenFile::new(writer, plan, clock.clone());
         let mut next: Option<(Time, usize, OpenFile<W>)> = None;
@@ -220,32 +258,25 @@ pub(super) fn write_files<W: FileWriter>(
         // which can arrive after the next take's first frame.
         let mut closing: Option<Closing<W>> = None;
         let mut failure = Ok(());
+        let mut fault = None;
+        let mut from = shared.epoch;
         let written = isocast_diagnostics::contain("file writer", || {
             // Once the capture has stopped: until when its last frames may
             // still arrive (queued here, or on their way from its frame
             // clock, which delivers each frame a frame after it is due).
             let mut draining: Option<std::time::Instant> = None;
             loop {
-                if let Err(err) = file.writer.poll_device() {
-                    failure = Err(err);
-                    break;
-                }
-                let packet = match draining {
-                    None if file.writer.monitors_device() => {
-                        match packets.recv_timeout(std::time::Duration::from_millis(40)) {
-                            Ok(packet) => Some(packet),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => None,
-                        }
-                    }
-                    None => packets.recv().ok(),
-                    Some(until) => packets
-                        .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
-                        .ok(),
-                };
-                let Some(packet) = packet else {
-                    break;
-                };
+                // No audio is required: a dead clock must still hear about
+                // a split, and a closing file must finish on a quiet queue.
+                let wait = draining.map_or(std::time::Duration::from_millis(40), |until| {
+                    until.saturating_duration_since(std::time::Instant::now())
+                });
+                let received = packets.recv_timeout(wait);
+                let disconnected = matches!(
+                    received,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ) || (draining.is_some() && received.is_err());
+                let packet = received.ok();
                 // Audio can keep this receiver alive after its video capture
                 // has stopped. Close that file instead of accepting splits
                 // whose first video frame can never arrive, once it holds
@@ -275,7 +306,99 @@ pub(super) fn write_files<W: FileWriter>(
                     ));
                 }
                 let end = shared.end();
+                // An ISO error travels separately so even a full packet
+                // queue cannot lose it. Keep the packets preceding that tick.
+                if fault.is_none() {
+                    fault = faults.try_recv().ok();
+                }
+                let progress = match &packet {
+                    Some(Packet::AudioGap { until, .. }) => *until,
+                    Some(
+                        Packet::Audio { pts, .. }
+                        | Packet::Video { pts, .. }
+                        | Packet::Skipped { pts },
+                    ) => *pts,
+                    None => now(),
+                };
+                if let Some((_, reason)) = fault.take_if(|(tick, _)| {
+                    *tick <= progress && next.as_ref().is_none_or(|(at, ..)| *tick < *at)
+                }) && failure.is_ok()
+                {
+                    failure =
+                        Err(file.stopped(&warn, VideoFaultKind::CompositorFailed, anyhow!(reason)));
+                }
+                // A failed file can never supply the picture that normally
+                // switches writers. Nor can a clock that fails on the first
+                // tick of the next take. Bound silent stalls too, but don't
+                // discard a slow writer's queued pictures on wall time alone.
+                if let Some((at, ..)) = next
+                    && at < end
+                    && progress >= at
+                    && (failure.is_err()
+                        || fault.is_some()
+                        || (progress >= at + super::STALL_AFTER
+                            && !matches!(packet, Some(Packet::Video { .. }))
+                            && now() >= at + super::STALL_AFTER))
+                {
+                    let (_, next_take, new) = next.take().expect("checked");
+                    if failure.is_ok()
+                        && fault.is_none()
+                        && file
+                            .newest_input
+                            .is_none_or(|last| last < at - super::STALL_AFTER)
+                    {
+                        failure = Err(file.stopped(
+                            &warn,
+                            VideoFaultKind::CompositorFailed,
+                            anyhow!("video stalled before the split"),
+                        ));
+                    }
+                    let old = std::mem::replace(&mut file, new);
+                    let ended =
+                        close_at_split(old, at, take, std::mem::replace(&mut failure, Ok(())));
+                    if let Some(c) = closing.replace(ended) {
+                        finish(c.file, c.at, c.take, c.failure);
+                    }
+                    take = next_take;
+                    from = at;
+                    wanted.writer.store(i64::MIN, Ordering::Release);
+                    wanted.split_settled(at);
+                }
+                // A failed successor must still let its predecessor drain
+                // late audio and finish, even if the queue goes silent.
+                if let Some(c) = &mut closing {
+                    if let Some(Packet::Audio {
+                        track,
+                        samples,
+                        pts,
+                        ..
+                    }) = &packet
+                        && c.failure.is_ok()
+                        && *pts < c.at
+                    {
+                        c.failure = c.file.audio(*track, samples, *pts, c.at.min(end));
+                    }
+                    if c.failure.is_err()
+                        || (progress >= c.at + SPLIT_FINISH_DELAY
+                            && (c.file.audio_complete(c.at) || progress >= c.at + SPLIT_AUDIO_WAIT))
+                    {
+                        let c = closing.take().expect("checked");
+                        finish(c.file, c.at, c.take, c.failure);
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                if failure.is_err() || (packet.is_none() && !file.writer.monitors_device()) {
+                    continue;
+                }
+                if let Err(err) = file.writer.poll_device() {
+                    failure = Err(file.stopped(&warn, VideoFaultKind::WriterFailed, err));
+                    continue;
+                }
+                let Some(packet) = packet else { continue };
                 let (result, newest) = match packet {
+                    Packet::Video { pts, .. } | Packet::Skipped { pts } if pts < from => continue,
                     Packet::AudioGap { track, from, until } => {
                         if let Some(c) = &mut closing {
                             c.file.source_gap(track, from, until.min(c.at).min(end));
@@ -287,7 +410,7 @@ pub(super) fn write_files<W: FileWriter>(
                         }
                         (Ok(()), until)
                     }
-                    Packet::Video { frame, pts } => {
+                    Packet::Video { frame, pts, .. } => {
                         // A split the session ends before stays pending, and is
                         // cancelled below.
                         if let Some((at, ..)) = next
@@ -298,34 +421,8 @@ pub(super) fn write_files<W: FileWriter>(
                             // This picture starts the take; `from` below
                             // stops asking for every one.
                             wanted.split_settled(at);
-                            let mut old = std::mem::replace(&mut file, new);
-                            // The ending take's pictures are all in: put them
-                            // on disk now rather than when its last audio
-                            // arrives, so a crash right after a split keeps
-                            // the take up to the split. A commit that fails
-                            // fails the file, like any other write error.
-                            let failure = if old.crash_safe {
-                                let committed = old.writer.commit().map(|_| ());
-                                old.publish_committed();
-                                committed.with_context(|| {
-                                    format!(
-                                        "{}: could not commit the take's files at the split",
-                                        old.plan.spec.path.display()
-                                    )
-                                })
-                            } else {
-                                Ok(())
-                            };
-                            // Commit itself may have encountered an encoder
-                            // fault. Bound the old incident now; Stop never
-                            // passes through this successful split handoff.
-                            clock.recovery.output_split(&old.plan.source, at);
-                            let ended = Closing {
-                                at,
-                                take,
-                                file: old,
-                                failure,
-                            };
+                            let old = std::mem::replace(&mut file, new);
+                            let ended = close_at_split(old, at, take, Ok(()));
                             // A split within the previous one's closing window
                             // finishes that file now (its sessions then end as
                             // this take's start; see `SPLIT_FINISH_DELAY`).
@@ -357,12 +454,6 @@ pub(super) fn write_files<W: FileWriter>(
                         pts,
                         ..
                     } => {
-                        if let Some(c) = &mut closing
-                            && c.failure.is_ok()
-                            && pts < c.at
-                        {
-                            c.failure = c.file.audio(track, &samples, pts, c.at.min(end));
-                        }
                         // Audio before a split goes to the current file; the next
                         // file holds what it gets until its first frame and trims
                         // it.
@@ -396,9 +487,7 @@ pub(super) fn write_files<W: FileWriter>(
                 let result = if file.crash_safe {
                     file.publish_committed();
                     let requested = file.plan.commit_requested.load(Ordering::Acquire);
-                    if requested > file.plan.commit_done.load(Ordering::Relaxed)
-                        && requested > file.plan.commit_failed.load(Ordering::Relaxed)
-                    {
+                    if requested > file.plan.commit_done.load(Ordering::Relaxed) {
                         let at = Time::from_nanos(file.plan.commit_at.load(Ordering::Relaxed));
                         let covered =
                             file.newest_input.is_some_and(|n| n >= at) && file.audio_complete(at);
@@ -416,8 +505,6 @@ pub(super) fn write_files<W: FileWriter>(
                                         "{}: could not commit the file at the pause",
                                         file.plan.spec.path.display()
                                     ));
-                                    *file.plan.commit_error.lock() = Some(format!("{err:#}"));
-                                    file.plan.commit_failed.store(requested, Ordering::Release);
                                     result.and(Err(err))
                                 }
                             }
@@ -430,24 +517,12 @@ pub(super) fn write_files<W: FileWriter>(
                 } else {
                     result
                 };
-                if let Some(c) = &closing
-                    && (c.failure.is_err()
-                        || (newest >= c.at + SPLIT_FINISH_DELAY
-                            && (c.file.audio_complete(c.at) || newest >= c.at + SPLIT_AUDIO_WAIT)))
-                {
-                    let c = closing.take().expect("checked");
-                    finish(c.file, c.at, c.take, c.failure);
-                }
                 if let Err(err) = result {
                     // The failed operation may have accepted an input before
                     // returning its error. Do not guess its fate. No later
-                    // original can enter this worker: report that known tail.
-                    file.note_output_end(
-                        isocast_protocol::manifest::VideoFaultKind::WriterFailed,
-                        &format!("{err:#}"),
-                    );
-                    failure = Err(err);
-                    break;
+                    // original can enter this file: report that known tail.
+                    failure = Err(file.stopped(&warn, VideoFaultKind::WriterFailed, err));
+                    continue;
                 }
                 // The end is immutable once reached. Finish as soon as the last
                 // video frame and every audio track are present; retaining the
@@ -610,7 +685,23 @@ impl<W: FileWriter> OpenFile<W> {
         self.plan.spec.video.fps
     }
 
-    fn note_output_end(&self, kind: isocast_protocol::manifest::VideoFaultKind, reason: &str) {
+    /// Retire just this file. It cannot promise a later pause commit, but
+    /// its packet worker can take a fresh writer at the next split.
+    fn stopped(
+        &self,
+        warn: &impl Fn(String),
+        kind: VideoFaultKind,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        let message = format!("{}: recording output stopped: {err:#}", self.plan.source);
+        self.note_output_end(kind, &message);
+        self.plan.output_active.store(0, Ordering::Release);
+        let _ = self.plan.stopped.set(message.clone());
+        warn(message.clone());
+        anyhow!(message)
+    }
+
+    fn note_output_end(&self, kind: VideoFaultKind, reason: &str) {
         let from = self.newest_input.map_or_else(
             || Time::from_nanos(self.plan.epoch.load(Ordering::Acquire)),
             |at| at.add_ticks(1, self.fps()),
@@ -1171,8 +1262,7 @@ mod tests {
             commit_requested: AtomicU64::new(0),
             commit_at: AtomicI64::new(i64::MIN),
             commit_done: AtomicU64::new(0),
-            commit_failed: AtomicU64::new(0),
-            commit_error: Mutex::new(None),
+            stopped: Default::default(),
             failed_report: Mutex::new(None),
             encoder: Mutex::new(None),
             audio: Vec::new(),

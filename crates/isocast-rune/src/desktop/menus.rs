@@ -2,8 +2,8 @@
 use rune::{El, Key, KeyEvent, MenuItem, Tx, col, row};
 
 use crate::{
-    App, canvas, diagnostics, history, hotkeys, kit, library, projectors, properties, remote,
-    scenes, settings, sources, wizard,
+    App, canvas, cues, diagnostics, history, hotkeys, kit, library, projectors, properties, remote,
+    scenes, settings, shows, sources, wizard,
 };
 
 type Entry = (&'static str, fn(&mut App));
@@ -41,6 +41,7 @@ const MENUS: &[Menu] = &[
         "File",
         &[
             ("Show Recordings", recordings),
+            ("Past Shows…", shows::open),
             ("Add Scene…", scenes::add),
             ("Add Source…", sources::add),
             ("Profiles and Scene Collections…", library::open),
@@ -83,6 +84,7 @@ const MENUS: &[Menu] = &[
         "Tools",
         &[
             ("Auto-Configuration Wizard…", wizard::open),
+            ("Add Cue…", cues::open),
             ("Permissions…", |s| {
                 s.open_dialog("wizard:permissions", "")
             }),

@@ -336,10 +336,10 @@ fn prepare_offer(
     })
 }
 
-fn video_config(records: &std::sync::mpsc::Receiver<Arc<[u8]>>) -> Result<Vec<u8>, RpcError> {
+fn video_config(records: &mpsc::Receiver<(u64, Arc<[u8]>)>) -> Result<Vec<u8>, RpcError> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let bytes = records.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        let (_, bytes) = records.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| invalid("whep_offer: program encoder did not provide H.264 configuration within 3 seconds"))?;
         let record = frames::Record::read(&mut bytes.as_ref())
             .map_err(failed)?
@@ -400,6 +400,18 @@ fn tracks(
     }
 }
 
+/// Both m-lines were negotiated send-only. In str0m, disabling send
+/// immediately clears the packetizer, paced sends, retransmissions and
+/// RTX cache. Restore the direction locally without renegotiating ICE or
+/// DTLS; no packet from the previous generation may be polled again.
+fn discard_media(rtc: &mut Rtc, video: Mid, audio: Mid) {
+    let mut api = rtc.sdp_api();
+    for mid in [video, audio] {
+        api.set_direction(mid, Direction::Inactive);
+        api.set_direction(mid, Direction::SendOnly);
+    }
+}
+
 impl Viewer {
     pub(super) fn run(
         mut self,
@@ -435,6 +447,9 @@ impl Viewer {
         let clock = now().as_nanos();
         let mut connected = false;
         let mut synced = false;
+        let gate = &daemon.cover.gate;
+        let output = gate.output("a WebRTC viewer", None);
+        let mut generation = gate.times();
         let mut wanted_at = Instant::now();
         let mut buffer = [0u8; 2048];
         while self.rtc.is_alive()
@@ -487,6 +502,14 @@ impl Viewer {
             }
             // Drain after each mutation, as required by str0m's sans-I/O API.
             let timeout = loop {
+                let current = gate.times();
+                if generation != current {
+                    discard_media(&mut self.rtc, self.video_track.0, self.audio_track.0);
+                    generation = current;
+                    synced = false;
+                    // A gate change must bypass the RTCP feedback rate limit.
+                    self.video.connected();
+                }
                 match self.rtc.poll_output().map_err(io::Error::other)? {
                     Output::Timeout(timeout) => break timeout,
                     Output::Transmit(packet) => {
@@ -496,12 +519,25 @@ impl Viewer {
                             return Ok(());
                         }
                         // Even authenticated SDP cannot make this an arbitrary UDP proxy.
-                        if packet.destination.ip() == self.peer
-                            && let Err(error) =
-                                self.socket.send_to(&packet.contents, packet.destination)
-                            && !transient_send(&error)
-                        {
-                            return Err(error);
+                        if packet.destination.ip() == self.peer {
+                            let Some(write) = output.begin(generation) else {
+                                continue;
+                            };
+                            match self.socket.send_to(&packet.contents, packet.destination) {
+                                // SRTP leaves the RTP header visible. The marker on
+                                // the last fragment completes a video access unit.
+                                Ok(_)
+                                    if synced
+                                        && packet.contents.len() >= 12
+                                        && packet.contents[0] >> 6 == 2
+                                        && packet.contents[1] == (0x80 | *self.video_track.1) =>
+                                {
+                                    write.shown()
+                                }
+                                Ok(_) => {}
+                                Err(error) if transient_send(&error) => {}
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
                     Output::Event(RtcEvent::KeyframeRequest(_)) => self.video.request_keyframe(),
@@ -514,7 +550,8 @@ impl Viewer {
             }
             if connected {
                 let video = match self.video.records.try_recv() {
-                    Ok(bytes) => Some(bytes),
+                    Ok((cover, bytes)) if cover == generation => Some(bytes),
+                    Ok(_) => continue,
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 };
@@ -543,7 +580,8 @@ impl Viewer {
                     }
                 }
                 let audio = match self.audio.packets.try_recv() {
-                    Ok(packet) => Some(packet),
+                    Ok(packet) if packet.cover == generation => Some(packet),
+                    Ok(_) => continue,
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 };
@@ -561,7 +599,7 @@ impl Viewer {
                 // Waiting for DTLS must never retain a seconds-old media backlog.
                 loop {
                     match self.video.records.try_recv() {
-                        Ok(bytes) => {
+                        Ok((_, bytes)) => {
                             let record = frames::Record::read(&mut bytes.as_ref())?
                                 .ok_or_else(|| io::Error::other("empty frame"))?;
                             if record.kind == frames::END
@@ -741,6 +779,43 @@ mod tests {
     }
 
     #[test]
+    fn cover_discards_unpolled_h264_and_opus_without_closing_the_session() {
+        let mut config = RtcConfig::new()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_opus(true, false);
+        let profile = Some(0x64001f);
+        add_h264(config.codec_config(), profile);
+        let now = Instant::now();
+        let mut sender = config.build(now);
+        let answer = sender
+            .sdp_api()
+            .accept_offer(profile_offer(&[0x64001f], true))
+            .unwrap();
+        let (video, audio) = tracks(&mut sender, &answer, profile).unwrap();
+        let enqueue = |rtc: &mut Rtc, (mid, pt): Track| {
+            let packet: Arc<[u8]> = [0, 0, 0, 1, 0x65].into();
+            let queued = Arc::downgrade(&packet);
+            rtc.writer(mid)
+                .unwrap()
+                .write(pt, now, MediaTime::from_micros(0), packet)
+                .unwrap();
+            assert!(queued.upgrade().is_some());
+            queued
+        };
+        let picture = enqueue(&mut sender, video);
+        let sound = enqueue(&mut sender, audio);
+        discard_media(&mut sender, video.0, audio.0);
+        assert!(picture.upgrade().is_none() && sound.upgrade().is_none());
+        for track in [video, audio] {
+            assert_eq!(
+                sender.media(track.0).unwrap().direction(),
+                Direction::SendOnly
+            );
+            enqueue(&mut sender, track);
+        }
+    }
+    #[test]
     fn h264_profile_negotiates_baseline_high_or_prefers_high_when_both_offered() {
         for (offered, requested, encoded) in [
             (vec![0x42e01f], H264Profile::ConstrainedBaseline, 0x42c01f),
@@ -846,7 +921,7 @@ mod tests {
     fn encoder_refusal_reason_reaches_the_whep_client() {
         let (send, records) = std::sync::mpsc::channel();
         let reason = b"video.profile: this Mac's H.264 encoder refused constrained_baseline";
-        send.send(frames::encode(frames::END, 0, 0, 0, reason).into())
+        send.send((0, frames::encode(frames::END, 0, 0, 0, reason).into()))
             .unwrap();
         let error = video_config(&records).unwrap_err();
         assert_eq!(error.code, RpcError::FAILED);

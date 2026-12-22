@@ -77,7 +77,7 @@ pub struct EventEntry {
     /// How long ago it arrived.
     pub seconds_ago: f64,
     /// The event: `type` (setup_changed, started, status, warning,
-    /// scene_changed, preview_changed, marker, stream, stopped,
+    /// audio_alert, scene_changed, preview_changed, marker, stream, stopped,
     /// source_changed, engine_changed, or connection when the server's
     /// connection to isocastd starts or ends) and its fields.
     #[serde(flatten)]

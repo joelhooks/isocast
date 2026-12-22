@@ -744,7 +744,7 @@ fn read_frame(
         return Ok(None);
     }
     let pts = header.map(MetaHeader::pts);
-    let timestamp = frame_time(pts, stream.time().ok().map(|time| time.now()));
+    let (timestamp, confirmed) = frame_time(pts, stream.time().ok().map(|time| time.now()));
     let data = buffer.datas_mut();
     // Only single-plane packed RGB was negotiated. Empty/corrupt frames are
     // not fatal (compositors can send them while a surface is hidden).
@@ -922,7 +922,12 @@ fn read_frame(
     {
         stats.record(transport, waited);
     }
-    Ok(frame.map(|f| (f, timestamp)))
+    Ok(frame.map(|mut frame| {
+        if !confirmed {
+            frame.mark_estimated_time();
+        }
+        (frame, timestamp)
+    }))
 }
 
 // Offset is the start of the valid memory chunk, not the first logical scan
@@ -1207,33 +1212,31 @@ fn monotonic_ns() -> Option<i64> {
     i64::try_from(i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec)).ok()
 }
 
-fn frame_time(pts: Option<i64>, stream_now: Option<i64>) -> Time {
-    // Bracket the engine clock with native-clock samples. The two clocks have
-    // different origins; raw PipeWire PTS must NEVER reach VideoSink.
-    let before = monotonic_ns();
+fn frame_time(pts: Option<i64>, stream_now: Option<i64>) -> (Time, bool) {
+    // Read the engine clock first. If preempted between reads, subtract
+    // the extra delay: never move an older picture past an uncover.
     let engine = crate::system::now();
-    let after = monotonic_ns();
-    let (Some(before), Some(after)) = (before, after) else {
-        return engine;
+    let Some(native) = monotonic_ns() else {
+        return (engine, false);
     };
-    let native = before.saturating_add(after.saturating_sub(before) / 2);
     map_time(engine, native, pts, stream_now)
 }
 
-fn map_time(engine: Time, native: i64, pts: Option<i64>, stream_now: Option<i64>) -> Time {
+fn map_time(engine: Time, native: i64, pts: Option<i64>, stream_now: Option<i64>) -> (Time, bool) {
     // Some producers use a stream-relative PTS or SPA_TIME_INVALID. In that
     // case use the graph cycle's documented CLOCK_MONOTONIC timestamp, not an
     // invented offset from the first received frame (which includes latency).
     let valid = |time: &i64| *time > 0 && time.abs_diff(native) <= 10_000_000_000;
-    let timestamp = pts
-        .filter(valid)
-        .or_else(|| stream_now.filter(valid))
-        .unwrap_or(native);
-    Time::from_nanos(
+    let pts = pts.filter(valid);
+    let timestamp = pts.or_else(|| stream_now.filter(valid)).unwrap_or(native);
+    let at = Time::from_nanos(
         engine
             .as_nanos()
             .saturating_add(timestamp.saturating_sub(native)),
-    )
+    );
+    // Neither a graph/receipt time nor a future presentation time proves
+    // this picture was captured after a privacy cut.
+    (at, pts.is_some_and(|t| t <= native))
 }
 
 fn serialize(object: Object) -> Result<Vec<u8>> {
@@ -1604,8 +1607,8 @@ mod tests {
         let native = 900_000_000_000;
         let cycle = native - 10_000_000;
         assert_eq!(
-            map_time(engine, native, Some(native - 20_000_000), Some(cycle)).as_nanos(),
-            2_980_000_000
+            map_time(engine, native, Some(native - 20_000_000), Some(cycle)),
+            (Time::from_nanos(2_980_000_000), true)
         );
         for pts in [
             None,
@@ -1615,11 +1618,12 @@ mod tests {
             Some(i64::MAX),
         ] {
             assert_eq!(
-                map_time(engine, native, pts, Some(cycle)).as_nanos(),
-                2_990_000_000
+                map_time(engine, native, pts, Some(cycle)),
+                (Time::from_nanos(2_990_000_000), false)
             );
         }
-        assert_eq!(map_time(engine, native, None, None), engine);
+        assert_eq!(map_time(engine, native, None, None), (engine, false));
+        assert!(!map_time(engine, native, Some(native + 5_000_000), None).1);
     }
 
     #[test]

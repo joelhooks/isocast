@@ -53,6 +53,13 @@ pub fn ink() -> Color {
 pub fn dim() -> Color {
     Color::srgb(0xbbbbbb)
 }
+/// A primary button's fill, and the text on it.
+pub fn solid_fill() -> Color {
+    Color::srgb(0xedb93e)
+}
+pub fn on_solid() -> Color {
+    Color::srgb(0x1a1408)
+}
 
 const BODY: TextStyle = TextStyle::new(13.0, 300.0).lh(18.0);
 const SMALL: TextStyle = TextStyle::new(12.0, 300.0).lh(16.0);
@@ -77,11 +84,30 @@ pub fn muted(value: impl Into<String>) -> El {
 }
 
 pub fn title(value: impl Into<String>) -> El {
-    label(value).font(HEADING).role("heading")
+    let value = value.into();
+    // The heading font's only zero has a bar through it, so a time looks
+    // struck out. Numbers use the text font's.
+    let digits: Vec<_> = value
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_digit())
+        .map(|(at, _)| (at..at + 1, "Mona Sans"))
+        .collect();
+    label(value)
+        .font(HEADING)
+        .role("heading")
+        .span_families(digits)
 }
 
 pub fn mono(value: impl Into<String>) -> El {
     label(value).font(MONO)
+}
+
+/// The engine's words as a sentence of their own.
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 fn focusable(control: El) -> El {
@@ -123,13 +149,13 @@ fn action_button(
             .child(content.color(dim()).group_color(ink())),
         Button::Primary => button
             .min_w(72.0)
-            .fill(Color::srgb(0xedb93e))
+            .fill(solid_fill())
             .hover_fill(Color::srgb(0xf3c552))
             .press_fill(Color::srgb(0xd9a52e))
             .child(
                 content
                     .font(TextStyle::new(13.0, 500.0).lh(18.0))
-                    .color(Color::srgb(0x1a1408)),
+                    .color(on_solid()),
             ),
         Button::Secondary | Button::Danger => button
             .fill(control())
@@ -198,6 +224,85 @@ pub fn icon(
         .hover_fill(Color::srgb(0x343434))
         .press_fill(Color::srgb(0x3e3e3e))
         .child(glyph.a11y_hidden())
+}
+
+/// An icon on its own, beside words that say it.
+pub fn glyph(name: &str, color: Color) -> El {
+    icons::get(name)
+        .map_or_else(el, |glyph| rune::icon(glyph, 16.0).color(color))
+        .shrink_by(0.0)
+        .a11y_hidden()
+}
+
+/// A button with an icon and a word.
+pub fn labelled(
+    key: impl Into<String>,
+    glyph: &str,
+    label: impl Into<String>,
+    action: impl Fn(&mut App) + 'static,
+) -> El {
+    let label = label.into();
+    pressable(key.into(), &label, action)
+        .center()
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .fill(control())
+        .hover_fill(Color::srgb(0x343434))
+        .press_fill(Color::srgb(0x3e3e3e))
+        .children(icons::get(glyph).map(|glyph| rune::icon(glyph, 16.0).color(dim()).a11y_hidden()))
+        .child(
+            text(label)
+                .font(BUTTON)
+                .color(ink())
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// [`solid`] where only the icon fits.
+pub fn solid_icon(
+    key: impl Into<String>,
+    glyph: &str,
+    label: impl Into<String>,
+    action: impl Fn(&mut App) + 'static,
+) -> El {
+    let label = label.into();
+    pressable(key.into(), &label, action)
+        .center()
+        .help(label)
+        .fill(solid_fill())
+        .hover_fill(Color::srgb(0xf3c552))
+        .press_fill(Color::srgb(0xd9a52e))
+        .children(
+            icons::get(glyph).map(|glyph| rune::icon(glyph, 16.0).color(on_solid()).a11y_hidden()),
+        )
+}
+
+/// The one that matters most: the colour of a primary button.
+pub fn solid(
+    key: impl Into<String>,
+    glyph: &str,
+    label: impl Into<String>,
+    action: impl Fn(&mut App) + 'static,
+) -> El {
+    let label = label.into();
+    pressable(key.into(), &label, action)
+        .center()
+        .gap(6.0)
+        .fill(solid_fill())
+        .hover_fill(Color::srgb(0xf3c552))
+        .press_fill(Color::srgb(0xd9a52e))
+        .children(
+            icons::get(glyph).map(|glyph| rune::icon(glyph, 16.0).color(on_solid()).a11y_hidden()),
+        )
+        .child(
+            text(label)
+                .font(TextStyle::new(13.0, 600.0).lh(18.0))
+                .color(on_solid())
+                .truncate()
+                .a11y_hidden(),
+        )
 }
 
 pub fn toggle(
@@ -359,8 +464,8 @@ pub fn password(
     editor(key.into(), value, placeholder, true, change)
 }
 
-pub fn dock(title: &str, body: El, footer: El) -> El {
-    let heading = row()
+pub fn dock_heading(title: &str) -> El {
+    row()
         .h(32.0)
         .px(14.0)
         .center_y()
@@ -372,7 +477,14 @@ pub fn dock(title: &str, body: El, footer: El) -> El {
                 .color(dim())
                 .truncate()
                 .a11y_hidden(),
-        );
+        )
+}
+
+pub fn dock(title: &str, body: El, footer: El) -> El {
+    dock_with(title, dock_heading(title), body, footer)
+}
+
+pub fn dock_with(title: &str, heading: El, body: El, footer: El) -> El {
     let toolbar = row()
         .h(34.0)
         .px(6.0)
@@ -409,6 +521,7 @@ pub fn sheet(heading: &str, width: f32, body: El, footer: El) -> El {
                 .truncate()
                 .help_when_truncated(heading),
         )
+        .children(crate::cover::in_sheet())
         .child(icon("sheet:close", "x", "Close", App::close_dialog));
     col()
         .key("sheet")

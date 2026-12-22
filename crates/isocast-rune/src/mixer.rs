@@ -17,6 +17,7 @@ use isocast_protocol::{Monitoring, SceneItem, Setup, Source};
 use rune::{Cursor, El, Phase, Shape, TextStyle, col, el, row};
 use serde_json::{Value, json};
 
+use crate::controls::warning;
 use crate::{App, kit, model};
 
 #[derive(Default)]
@@ -111,6 +112,12 @@ fn toggle_mute(s: &mut App, id: &str) {
     if let Some(src) = source(s, id) {
         let muted = !src.audio.muted;
         change_mix(s, None, Some((id, muted)));
+    }
+}
+
+pub(crate) fn unmute(s: &mut App, id: &str) {
+    if source(s, id).is_some_and(|src| src.audio.muted) {
+        toggle_mute(s, id);
     }
 }
 
@@ -337,15 +344,29 @@ fn strip(
     let name = model::source_name(src);
     let id = &src.id;
     let a = src.audio;
+    let covered = crate::cover::mutes(s, id);
+    let alert = crate::alerts::mark(s, id);
+    let silent = a.muted || covered;
     let mut title = col().grow(1.).min_w(0.).max_w(150.).justify_center().child(
         kit::label(name)
             .font(TextStyle::new(13., 500.).lh(18.))
             .truncate_fade()
             .help_when_truncated(name)
-            .color(if a.muted { kit::dim() } else { kit::ink() }),
+            .color(if silent { kit::dim() } else { kit::ink() }),
     );
     let run = s.session.running.get(id);
     let flag = match run.map(|r| r.state) {
+        _ if covered => {
+            let words = if narrow { "Covered" } else { "Muted by cover" };
+            Some(
+                kit::muted(words)
+                    .color(kit::accent())
+                    .help("Muted by the cover"),
+            )
+        }
+        _ if alert.is_some() => {
+            alert.map(|words| kit::muted(words[usize::from(narrow)]).color(warning()))
+        }
         Some(SourceRun::Failed) if run.is_some_and(|r| !r.needs_pick) => Some(
             kit::label("Failed").color(kit::danger_color()).help(
                 run.and_then(|r| r.error.as_deref())
@@ -459,7 +480,7 @@ fn strip(
                 .grow(1.2)
                 .min_w(if narrow { 72. } else { 90. })
                 .child(slider(src, Param::Gain))
-                .child(meter.bar(format!("{name} level"), a.muted, 3.)),
+                .child(meter.bar(format!("{name} level"), silent, 3.)),
         )
         .child(tail)
 }
@@ -534,6 +555,7 @@ pub fn dock(s: &App) -> El {
                 soloed,
                 narrow,
                 (twitch, a.leave_out_of_vod),
+                (crate::cover::mutes(s, id), crate::alerts::mark(s, id)),
                 run.map(|r| (r.state as u8, r.needs_pick, r.error.as_deref())),
             );
             let meter = s.mixer.meters.for_source(s, src);

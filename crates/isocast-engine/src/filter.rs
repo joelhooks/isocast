@@ -812,6 +812,16 @@ impl Filters {
         self.shader_frames.retain(|(id, _), _| keep_shader(id));
     }
 
+    /// Forget every picture kept from earlier frames: those render delays
+    /// hold back, and what shaders feed on. They start again from the next.
+    pub(crate) fn forget_pictures(&mut self) {
+        if let Some(delays) = &mut self.delays {
+            delays.clear();
+        }
+        self.shader_feedback.clear();
+        self.shader_frames.clear();
+    }
+
     /// Release per-source WGSL shader feedback textures, frame counters, and
     /// cached pipeline entries (including failed ones) for sources and shader
     /// files no longer referenced by the active setup (leaving scene filter

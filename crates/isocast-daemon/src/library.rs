@@ -199,7 +199,7 @@ fn switch_refusal(state: &State, what: &str) -> Option<String> {
     if state.streaming() || state.streams_starting > 0 {
         return Some(format!(
             "can't switch {what} while streaming: the stream would change under its viewers; \
-             stop it first (`isocast stream stop`, or MCP's stop_stream), then switch"
+             stop it first (`isocast stream stop`, or call `stream_stop`), then switch"
         ));
     }
     None
@@ -838,6 +838,7 @@ impl Daemon {
         }
         notes.extend(cleared.iter().cloned());
         self.note_local_recording_folder(&setup.recording.folder);
+        self.cover.follow(&setup);
         state.setup = Some(setup);
         state.hotkey_holds.clear();
         state.revision += 1;
@@ -865,6 +866,7 @@ impl Daemon {
         // scene and preview: ids the one before chose may mean other scenes.
         let vertical_events =
             crate::sync_canvases(&mut state, &vertical_before, collection_changed);
+        self.show_log.record_setup(&state, self.cover.on());
         drop(state);
         {
             let _files = self.saved.lock();

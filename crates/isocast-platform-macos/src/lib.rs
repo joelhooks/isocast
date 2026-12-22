@@ -448,6 +448,12 @@ impl Platform for MacPlatform {
         Ok((Capture::Display(capture), format))
     }
 
+    fn request_screen_frame(&self, capture: &Capture) {
+        if let Capture::Display(display) = capture {
+            display.refresh();
+        }
+    }
+
     fn capture_camera(
         &self,
         device: &str,

@@ -1485,6 +1485,21 @@ fn format_schema_definition(
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(variants) = schema.get(key).and_then(Value::as_array) {
+            // Externally tagged enums such as CueWhen have a single
+            // required property per variant, with the value as its payload.
+            let options: Option<Vec<_>> = variants
+                .iter()
+                .map(|v| {
+                    let variant = resolve_ref(v, schemas);
+                    let properties = variant.get("properties")?.as_object()?;
+                    let (field, value) = properties.iter().next()?;
+                    (properties.len() == 1 && variant["required"][0] == field.as_str())
+                        .then(|| format!("{{ {field}: {} }}", ts_type(value, schemas, 1)))
+                })
+                .collect();
+            if let Some(options) = options.filter(|options| !options.is_empty()) {
+                return Some(format!("type {name} = {}", options.join(" | ")));
+            }
             let tags: Vec<String> = variants
                 .iter()
                 .filter_map(|v| {
@@ -1555,6 +1570,15 @@ mod tests {
             "{:?}",
             res.methods
         );
+        let when = search(Some("CueWhen"), 5, 0);
+        assert_eq!(when.types[0].name, "CueWhen");
+        for field in [
+            "after_seconds: number",
+            "at: string",
+            "countdown_ends: string",
+        ] {
+            assert!(when.types[0].definition.contains(field), "{:?}", when.types);
+        }
         let types_res = search(Some("StreamService"), 5, 0);
         assert_eq!(types_res.types[0].name, "StreamService");
         assert!(

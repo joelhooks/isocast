@@ -460,6 +460,18 @@ impl DrawList {
         self.motion.exit_sources()
     }
 
+    /// End every `exit` animation now, without drawing the rest of it.
+    pub(crate) fn end_exits(&mut self) {
+        if self.motion.exits.is_empty() {
+            return;
+        }
+        self.motion.exits.clear();
+        self.motion.exit_generation += 1;
+        self.generation += 1;
+        self.exit_content_textures.clear();
+        self.ghost_pictures.clear();
+    }
+
     /// Generation counter for active exiting items (changes when an exit
     /// starts or finishes).
     pub(crate) fn exit_generation(&self) -> u64 {
