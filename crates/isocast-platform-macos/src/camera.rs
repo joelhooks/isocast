@@ -466,7 +466,7 @@ pub(crate) fn choose_format(
 
 fn rate_from_duration(duration: CMTime) -> Option<f64> {
     let seconds = unsafe { duration.seconds() };
-    (seconds.is_finite() && seconds > 0.0).then(|| 1.0 / seconds)
+    (seconds.is_finite() && seconds > 0.0).then_some(1.0 / seconds)
 }
 
 fn fps_from_duration(duration: CMTime) -> Option<u32> {

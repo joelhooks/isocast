@@ -323,7 +323,7 @@ pub fn process_cpu_seconds() -> Option<f64> {
     let ticks = process_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?)?;
     // SAFETY: sysconf is a read-only process constant query.
     let rate = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    (rate > 0).then(|| ticks as f64 / rate as f64)
+    (rate > 0).then_some(ticks as f64 / rate as f64)
 }
 
 pub fn thread_cpu_time() -> Option<Duration> {
@@ -359,7 +359,7 @@ pub fn system_cpu_seconds() -> Option<f64> {
     let (busy, _) = parse_system_cpu_ticks(&std::fs::read_to_string("/proc/stat").ok()?)?;
     // SAFETY: sysconf is a read-only process constant query.
     let rate = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    (rate > 0).then(|| busy as f64 / rate as f64)
+    (rate > 0).then_some(busy as f64 / rate as f64)
 }
 
 /// Parse Linux PSI (`/proc/pressure/memory`) `avg10` stall percentages.

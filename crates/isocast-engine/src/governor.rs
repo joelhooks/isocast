@@ -118,107 +118,6 @@ fn viewer_pressure_until(now: u64) -> u64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        PREVIEW_PAUSED, RemoteViewers, Sample, preview_output, preview_step, previews_paused_for,
-    };
-
-    #[test]
-    fn previews_paused_includes_loss_pause_on_hardware() {
-        assert!(previews_paused_for(
-            true,
-            false,
-            PREVIEW_PAUSED,
-            false,
-            false
-        ));
-        assert!(!previews_paused_for(
-            true,
-            true,
-            PREVIEW_PAUSED,
-            false,
-            false
-        ));
-        assert!(!previews_paused_for(
-            false,
-            false,
-            PREVIEW_PAUSED,
-            false,
-            false
-        ));
-        assert!(!previews_paused_for(true, false, 15, false, true));
-        assert!(previews_paused_for(true, false, 0, true, true));
-        assert!(!previews_paused_for(true, false, 0, true, false));
-    }
-
-    #[test]
-    fn every_preview_step_reduces_actual_canvas_work() {
-        // A 60 fps request on a 30 fps canvas must not first become 30.
-        assert_eq!(preview_step(0, 60, 30, true), Some(15));
-        assert_eq!(preview_step(15, 60, 30, true), Some(5));
-        assert_eq!(preview_step(5, 60, 30, true), Some(PREVIEW_PAUSED));
-        assert_eq!(preview_step(PREVIEW_PAUSED, 60, 30, true), None);
-        assert_eq!(preview_step(0, 60, 60, true), Some(30));
-        assert_eq!(preview_step(30, 60, 60, true), Some(15));
-        assert_eq!(preview_step(0, 7, 30, true), Some(5));
-        assert_eq!(preview_step(0, 0, 30, true), None);
-        assert_eq!(
-            preview_step(0, 60, Sample::default().canvas_fps, true),
-            Some(15)
-        );
-        assert_eq!(preview_step(0, 60, 30, false), Some(15));
-        assert_eq!(preview_step(15, 60, 30, false), None);
-        assert_eq!(preview_step(0, 7, 30, false), None);
-    }
-
-    #[test]
-    fn preview_pause_names_recordings_and_live_streams_not_replay() {
-        assert_eq!(preview_output(false, false), None);
-        assert_eq!(preview_output(true, false), Some("recording"));
-        assert_eq!(preview_output(false, true), Some("live stream"));
-        assert_eq!(
-            preview_output(true, true),
-            Some("recording and live stream")
-        );
-    }
-
-    #[test]
-    fn sheds_newest_once_per_protected_pressure_episode() {
-        let mut viewers = RemoteViewers::default();
-        let oldest = viewers.acquire(true, 0, 0).unwrap();
-        let middle = viewers.acquire(true, 0, 0).unwrap();
-        let newest = viewers.acquire(true, 0, 0).unwrap();
-        assert!(viewers.acquire(true, 0, 0).is_err());
-        // The oldest worker can poll first; it must select the newest, not itself.
-        assert!(!viewers.should_shed(oldest, true, 5100, 100));
-        assert!(!viewers.should_shed(middle, true, 5100, 100));
-        assert!(viewers.should_shed(newest, true, 5100, 100));
-        viewers.release(newest);
-        // Clear -> pressed within the hold is the same episode, not a cascade.
-        assert!(!viewers.should_shed(middle, true, 0, 110));
-        assert!(!viewers.should_shed(middle, true, 5120, 120));
-        assert!(!viewers.should_shed(oldest, true, 5120, 120));
-        assert!(viewers.acquire(true, 0, 130).is_err());
-        // Only a new episode can shed the next newest survivor.
-        assert!(!viewers.should_shed(middle, true, 0, 5120));
-        assert!(!viewers.should_shed(oldest, true, 10130, 5130));
-        assert!(viewers.should_shed(middle, true, 10130, 5130));
-    }
-
-    #[test]
-    fn idle_pressure_neither_sheds_nor_blocks_reconnects() {
-        let mut viewers = RemoteViewers::default();
-        let first = viewers.acquire(false, 5000, 0).unwrap();
-        assert!(!viewers.should_shed(first, false, 5000, 0));
-        assert!(viewers.should_shed(first, true, 5100, 100));
-        viewers.release(first);
-        // A retained auxiliary-refusal timer does not make an idle engine protected.
-        let reconnected = viewers.acquire(false, 5100, 120).unwrap();
-        assert!(!viewers.should_shed(reconnected, false, 5100, 120));
-    }
-}
-
 impl RemoteViewer {
     pub fn acquire() -> Result<Self, &'static str> {
         let id = {
@@ -1720,5 +1619,106 @@ impl Controller {
                 || self.last_stream_restore.is_some()
                 || (!sample.paused && !self.delivering));
         changed.then_some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PREVIEW_PAUSED, RemoteViewers, Sample, preview_output, preview_step, previews_paused_for,
+    };
+
+    #[test]
+    fn previews_paused_includes_loss_pause_on_hardware() {
+        assert!(previews_paused_for(
+            true,
+            false,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(
+            true,
+            true,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(
+            false,
+            false,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(true, false, 15, false, true));
+        assert!(previews_paused_for(true, false, 0, true, true));
+        assert!(!previews_paused_for(true, false, 0, true, false));
+    }
+
+    #[test]
+    fn every_preview_step_reduces_actual_canvas_work() {
+        // A 60 fps request on a 30 fps canvas must not first become 30.
+        assert_eq!(preview_step(0, 60, 30, true), Some(15));
+        assert_eq!(preview_step(15, 60, 30, true), Some(5));
+        assert_eq!(preview_step(5, 60, 30, true), Some(PREVIEW_PAUSED));
+        assert_eq!(preview_step(PREVIEW_PAUSED, 60, 30, true), None);
+        assert_eq!(preview_step(0, 60, 60, true), Some(30));
+        assert_eq!(preview_step(30, 60, 60, true), Some(15));
+        assert_eq!(preview_step(0, 7, 30, true), Some(5));
+        assert_eq!(preview_step(0, 0, 30, true), None);
+        assert_eq!(
+            preview_step(0, 60, Sample::default().canvas_fps, true),
+            Some(15)
+        );
+        assert_eq!(preview_step(0, 60, 30, false), Some(15));
+        assert_eq!(preview_step(15, 60, 30, false), None);
+        assert_eq!(preview_step(0, 7, 30, false), None);
+    }
+
+    #[test]
+    fn preview_pause_names_recordings_and_live_streams_not_replay() {
+        assert_eq!(preview_output(false, false), None);
+        assert_eq!(preview_output(true, false), Some("recording"));
+        assert_eq!(preview_output(false, true), Some("live stream"));
+        assert_eq!(
+            preview_output(true, true),
+            Some("recording and live stream")
+        );
+    }
+
+    #[test]
+    fn sheds_newest_once_per_protected_pressure_episode() {
+        let mut viewers = RemoteViewers::default();
+        let oldest = viewers.acquire(true, 0, 0).unwrap();
+        let middle = viewers.acquire(true, 0, 0).unwrap();
+        let newest = viewers.acquire(true, 0, 0).unwrap();
+        assert!(viewers.acquire(true, 0, 0).is_err());
+        // The oldest worker can poll first; it must select the newest, not itself.
+        assert!(!viewers.should_shed(oldest, true, 5100, 100));
+        assert!(!viewers.should_shed(middle, true, 5100, 100));
+        assert!(viewers.should_shed(newest, true, 5100, 100));
+        viewers.release(newest);
+        // Clear -> pressed within the hold is the same episode, not a cascade.
+        assert!(!viewers.should_shed(middle, true, 0, 110));
+        assert!(!viewers.should_shed(middle, true, 5120, 120));
+        assert!(!viewers.should_shed(oldest, true, 5120, 120));
+        assert!(viewers.acquire(true, 0, 130).is_err());
+        // Only a new episode can shed the next newest survivor.
+        assert!(!viewers.should_shed(middle, true, 0, 5120));
+        assert!(!viewers.should_shed(oldest, true, 10130, 5130));
+        assert!(viewers.should_shed(middle, true, 10130, 5130));
+    }
+
+    #[test]
+    fn idle_pressure_neither_sheds_nor_blocks_reconnects() {
+        let mut viewers = RemoteViewers::default();
+        let first = viewers.acquire(false, 5000, 0).unwrap();
+        assert!(!viewers.should_shed(first, false, 5000, 0));
+        assert!(viewers.should_shed(first, true, 5100, 100));
+        viewers.release(first);
+        // A retained auxiliary-refusal timer does not make an idle engine protected.
+        let reconnected = viewers.acquire(false, 5100, 120).unwrap();
+        assert!(!viewers.should_shed(reconnected, false, 5100, 120));
     }
 }

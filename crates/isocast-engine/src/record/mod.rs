@@ -1986,7 +1986,7 @@ fn live_status(
                     frames,
                     dropped_frames: head + due.saturating_sub(frames),
                     audio_dropouts: plan.audio_dropouts.load(Ordering::Relaxed),
-                    committed_seconds: (committed >= 0).then(|| committed as f64 / 1e9),
+                    committed_seconds: (committed >= 0).then_some(committed as f64 / 1e9),
                 }
             })
             .collect(),
